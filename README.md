@@ -5,14 +5,17 @@
 A live VALORANT match tracker plus a settings saver, in one small app. You only need the Riot Client open.
 
 - **Live match:** rank, RR, peak rank, win rate, K/D, HS%, recent form, parties (duo / trio / stacks) and skins for all ten players. It fills in by itself when you hit agent select.
-- **Player hints:** win and loss streaks, possible smurfs, players off their main agent, and a rough team edge.
+- **Player hints:** win and loss streaks, possible smurfs, possible win traders, players off their main agent, and a rough team edge.
 - **Players you've met:** valset remembers who was in your matches. Tag someone *good* or *avoid*, write a note, and it shows up (with a warning for *avoid*) the next time you're in a game together.
 - **Your session:** tonight's wins, losses and RR, your rank progress, and a recap card after every match.
 - **Dodge:** a button in agent select, plus a hotkey that works from inside the game.
 - **Settings saves:** save and load your settings per Riot account, without opening, closing and reopening the game. Before a load it shows exactly what would change.
 - **Updates itself** from this repo's releases. It asks before installing.
+- **Demo mode:** `valset demo` runs the whole screen on a simulated match, so you can look around without a game running.
 
 > **Beta.** It works, but it isn't perfect yet. valset backs up the account before every load, and **Undo the last load** puts it back.
+
+**Try it without a game:** run `valset demo` (or `python demo.py`). A made-up lobby goes from the menus to agent select, the match and the result, over and over, and `]` skips to the next part. It uses a throwaway copy of your notes and saves, so nothing real changes.
 
 ## What it saves
 
@@ -33,7 +36,7 @@ Rather not install anything? Download **`valset.exe`** instead and put it in its
 
 Windows SmartScreen may warn you because the exe isn't signed. Click **More info**, then **Run anyway**. If you'd rather run from source, install [Python 3.10+](https://www.python.org/downloads/) and double-click `valset.bat`.
 
-valset runs full-screen in its terminal window, made to sit on a second monitor: drag it there and leave it. The board also fits narrow (portrait) windows. It has its own dark theme; turn **Dark background** off in Options to use your terminal's colours.
+valset runs full-screen in its terminal window, made to sit on a second monitor: drag it there and leave it. The board also fits narrow (portrait) windows. It has its own dark theme: pick **Charcoal** (the default), **Midnight**, **Plum** or **Valorant navy** with **Background colour** in Options, or turn **Dark background** off to use your terminal's colours.
 
 There are four screens: **1 Live**, **2 Players**, **3 Saves** and **4 Options**. Everything works with the mouse: click a tab, click a row to pick it, click it again (or double-click) to open it, and scroll with the wheel. The bottom line always shows the keys you can use right now, and you can click those too.
 
@@ -61,6 +64,8 @@ While you're in the menus, the Live screen shows your rank with a bar to the nex
 
 ### Player details, notes and tags
 
+Skins show under each player: the weapon in grey and the skin's name in purple (Options › **Show skins** turns them off).
+
 Click a player (or move to them with `↑` `↓`) to open their details: their last few competitive games, every time you've played with or against them, and your note. Press **N** to write a note and **T** to tag them *good* or *avoid*. The next time they're in your match, the tag and note show on their row, and an *avoid* tag also pops up a warning, in agent select too, so you still have time to dodge.
 
 **Players** (`2`) lists everyone you've met, tagged players first. Your notes stay on this PC in `profiles\players.json`, next to your saves. Players who hide their name show as their agent; valset never shows or stores the name they hid.
@@ -70,6 +75,7 @@ The **NOTES** column also shows:
 - **`met 2×`**: you've played with or against them before.
 - **`▲3W streak`** / **`▼3L streak`**: they won or lost all of their last 3 competitive games.
 - **`smurf?`**: a low account level for their rank, or a low level with a very high K/D and HS%. It's a hint, not proof.
+- **`WIN TRADER?`**: they lost at least 2 of their last 3 competitive games while dying 10 or more times more than they killed (like 4/17), the way someone throwing on purpose would. Also a hint, not proof.
 - **`main Jett`**: they usually play another agent.
 
 **Team edge** (in game) is a rough guess at your team's chances from rank, K/D and win rate. Treat it as a vibe check, not a prediction.
@@ -104,7 +110,9 @@ If you have v0.1.0-beta, download the new exe by hand once. That version didn't 
 
 **Save:** go to **Saves** (`3`), press **Enter** on **+ Save my current settings**, type a name (or just press Enter).
 
-**Load:** close VALORANT, highlight a save and press **Enter**. valset shows what would change (for example `Sens 0.35 → 0.42 · Crosshair 6 changes · Audio same`). Press **Enter** again to load everything, or **P** to pick the parts (it starts with just the parts that differ). Your current settings are backed up first, and **U** undoes the load.
+**Load:** close VALORANT, highlight a save and press **Enter**. valset shows what would change (for example `Sens 0.35 → 0.42 · Crosshair 6 changes · Audio same`). Press **Enter** again to load everything, or **P** to pick the parts (it starts with just the parts that differ). Your current settings are backed up first, and **U** undoes the load (the backup is kept for your last load only).
+
+**One save per name:** saving an account again under the same name replaces the old save instead of adding a copy. Automatic backups work the same way: one per account, listed as *Before your last load*.
 
 **Copy settings from one account to another:** save on account 1, switch to account 2 in the Riot Client, and load it. Saves from other accounts are listed under **Other accounts**.
 
@@ -114,6 +122,7 @@ Use `valset.exe` instead of `python valset.py` if you have the exe.
 
 ```
 python valset.py live          # live tracker in the terminal
+python valset.py demo          # the valset screen on a simulated match (] skips ahead)
 python valset.py menu          # the old terminal menu
 python valset.py update        # install a newer release from GitHub (--check to only look)
 python valset.py --version
