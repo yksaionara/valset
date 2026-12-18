@@ -58,7 +58,7 @@ VAL_CONFIG = LOCALAPPDATA / "VALORANT" / "Saved" / "Config"
 VAL_LOG = LOCALAPPDATA / "VALORANT" / "Saved" / "Logs" / "ShooterGame.log"
 GAME_EXE = "VALORANT-Win64-Shipping.exe"
 
-VERSION = "0.3.1-beta"  # the release tag must be "v" + this; the updater compares against it
+VERSION = "0.4.0-beta"  # the release tag must be "v" + this; the updater compares against it
 SETTINGS_TYPE = "Ares.PlayerSettings"
 USER_AGENT = f"valset/{VERSION}"  # honest app name; Python's default UA is blocked by Cloudflare
 # base64 of {"platformType":"PC","platformOS":"Windows",...} exactly as the game sends it
@@ -572,6 +572,11 @@ def write_account(s: Session):
     }, indent=2), encoding="utf-8")
 
 
+def _save_key(x: Snap):
+    """Saves with the same key are the same save made again: same account, same name, same kind."""
+    return x.puuid, x.label.strip().lower(), bool(x.meta.get("auto"))
+
+
 def all_snapshots(current_puuid=None):
     snaps = []
     if PROFILES.exists():
@@ -580,8 +585,18 @@ def all_snapshots(current_puuid=None):
                 snaps.append(Snap(meta_file.parent, json.loads(meta_file.read_text(encoding="utf-8"))))
             except (OSError, json.JSONDecodeError):
                 pass
+    snaps.sort(key=lambda x: (x.meta.get("created", ""), x.id), reverse=True)
+    # one save per account and name: the newest stays, older copies (from before saving
+    # replaced them) are cleared out
+    seen, kept = set(), []
+    for x in snaps:
+        if _save_key(x) in seen:
+            shutil.rmtree(x.path, ignore_errors=True)
+            continue
+        seen.add(_save_key(x))
+        kept.append(x)
+    snaps = kept
     # current account first, then the rest grouped by account; newest first inside each group
-    snaps.sort(key=lambda x: x.meta.get("created", ""), reverse=True)
     snaps.sort(key=lambda x: (x.puuid != current_puuid, x.account.lower()))
     return snaps
 
@@ -627,6 +642,11 @@ def save_snapshot(s: Session, label="", auto=False):
     }
     (path / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     write_account(s)
+    # saving again under the same name replaces the old save instead of adding a copy
+    new = Snap(path, meta)
+    for old in all_snapshots(s.puuid):
+        if old.path != path and _save_key(old) == _save_key(new):
+            shutil.rmtree(old.path, ignore_errors=True)
     if auto:
         autos = [x for x in all_snapshots(s.puuid) if x.puuid == s.puuid and x.meta.get("auto")]
         for old in autos[AUTO_KEEP:]:
@@ -835,8 +855,8 @@ def apply_snapshot(s: Session, snap: Snap, cats, backup_label="before restore"):
 
 
 def undo_backups(s: Session):
-    """Backups made right before a load, newest first. Each one is used up once undone,
-    so undoing again steps further back instead of redoing the load."""
+    """The backup made right before the last load (one per account: each load replaces it).
+    It's used up once undone, so undoing twice doesn't redo the load."""
     return [x for x in all_snapshots(s.puuid)
             if x.puuid == s.puuid and x.meta.get("auto") and x.label == "before restore"]
 
@@ -937,6 +957,11 @@ def _live(a):
     tracker.cmd_live(a)
 
 
+def _demo(a):
+    import demo  # imported here: demo imports from this file
+    demo.run()
+
+
 def _update(a):
     import updater
     return updater.cmd_update(a)
@@ -1001,6 +1026,9 @@ def build_parser():
     sp.add_argument("--no-skins", action="store_true", help="hide the skin line under each player")
     sp.add_argument("--interval", type=float, default=5, help="seconds between refreshes")
     sp.set_defaults(fn=_live)
+
+    sub.add_parser("demo", help="try the valset screen on a simulated match (your account and data aren't touched)"
+                   ).set_defaults(fn=_demo)
 
     sp = sub.add_parser("update", help="check GitHub for a newer valset and install it")
     sp.add_argument("--check", action="store_true", help="only say whether there's an update")

@@ -29,8 +29,31 @@ from valset import VERSION, AppError
 
 C = dict(text="#ece8e1", muted="#7f8d9b", dim="#4d5c6a", accent="#ff4655", good="#3ddc97", bad="#ff5c6c",
          warn="#ffc857", info="#5cc8ff", gold="#f5d26b", line="#24384a", ally="#3ddcb4", enemy="#ff5c6c",
-         ink="#0b1218")
-BG = dict(page="#0f1923", panel="#16232f", stripe="#121f2a", sel="#1e3345", chip="#25394b")
+         ink="#0b1218", skin="#c9a7ff", trade="#ff9f43")
+# backgrounds you can pick in Options; each sets the page, panels and the faint lines on it
+THEMES = {
+    "Charcoal": dict(page="#131519", panel="#1b1e24", stripe="#171a1f", sel="#262e3a", chip="#2b313b",
+                     line="#2e3540", dim="#5c6672"),
+    "Midnight": dict(page="#0b0e14", panel="#131823", stripe="#0f131b", sel="#1d2638", chip="#232c3d",
+                     line="#26314a", dim="#566278"),
+    "Plum": dict(page="#16131b", panel="#1f1b26", stripe="#1a1720", sel="#2e2639", chip="#332b40",
+                 line="#3a3147", dim="#675d75"),
+    "Valorant navy": dict(page="#0f1923", panel="#16232f", stripe="#121f2a", sel="#1e3345", chip="#25394b",
+                          line="#24384a", dim="#4d5c6a"),
+}
+DEFAULT_THEME = "Charcoal"
+AUTO_LABELS = {"before restore": "Before your last load", "before undo": "Before your last undo",
+               "auto on login": "First time signed in"}
+BG = {}
+
+
+def use_theme(name):
+    t = THEMES.get(name) or THEMES[DEFAULT_THEME]
+    BG.update({k: t[k] for k in ("page", "panel", "stripe", "sel", "chip")})
+    C.update(line=t["line"], dim=t["dim"])
+
+
+use_theme(DEFAULT_THEME)
 RANK_COLORS = ["#9aa4ad", "#c08a56", "#c9d4dc", "#f0c24f", "#3fc6cc", "#c792f5", "#3fd68b", "#ff6b86", "#ffe27a"]
 PARTY_COLORS = ["#ffb020", "#4cc3ff", "#b794ff", "#ff7ac6", "#5fe3a1", "#ff8a65"]
 HOTKEYS = [  # presets you can cycle through in Options (Windows virtual-key codes)
@@ -118,11 +141,12 @@ def rank_col(tier):
     return RANK_COLORS[min(8, (tier - 3) // 3)] if tier and tier >= 3 else C["muted"]
 
 
-def chip(text, color=C["text"], bg=BG["chip"]):
-    return paint(f" {text} ", color, True, bg)
+def chip(text, color=None, bg=None):
+    return paint(f" {text} ", color or C["text"], True, bg or BG["chip"])
 
 
-def bar(frac, width, on, off=C["line"], off_char="░"):
+def bar(frac, width, on, off=None, off_char="░"):
+    off = off or C["line"]
     n = max(0, min(width, round(frac * width)))
     return paint("█" * n, on) + paint(off_char * (width - n), off)
 
@@ -333,6 +357,7 @@ class Console:
 class TUI:
     def __init__(self):
         self.prefs = app.load_prefs()
+        use_theme(self.prefs.get("theme", DEFAULT_THEME))
         self.live = app.Live()
         self.hotkey = app.Hotkey(self.live.hotkey_pressed)
         self.apply_hotkey()
@@ -372,8 +397,10 @@ class TUI:
         app.save_prefs(self.prefs)
         if key in ("hotkey", "hotkey_enabled"):
             self.apply_hotkey()
-        if key == "theme_bg" and self.con:
-            self.con.set_theme(value)
+        if key == "theme":
+            use_theme(value)
+        if key in ("theme_bg", "theme") and self.con:
+            self.con.set_theme(self.prefs.get("theme_bg", True))
         if key == "mouse" and self.con:
             self.con.set_mouse(value)
 
@@ -800,8 +827,10 @@ class TUI:
         else:
             lines = [f"{mark}{stripe} {agent}{name_s} {rank} {peak} {wr} {kd} {hs}  {form}  {tag} {notes}"]
         if skins and p["skins"]:
-            sk = "   ".join(f"{k['weapon']}: {k['name']}" for k in p["skins"])
-            lines.append(f" {stripe}" + paint(("   " if narrow else " " * 12) + sk, C["dim"]))
+            sk = "   ".join(paint(f"{k['weapon']} ", C["muted"]) +
+                           (paint(k["name"], C["dim"]) if k["name"] == "Default" else paint(k["name"], C["skin"], True))
+                           for k in p["skins"])
+            lines.append(f" {stripe}" + ("   " if narrow else " " * 12) + sk)
         if picked:
             lines += self.player_detail(p, stripe)
         pu = p["puuid"]
@@ -825,7 +854,11 @@ class TUI:
         if memo.get("met"):
             out.append(paint(f"met {memo['met']}×", C["info"], True))
         for kind, text in p.get("flags") or []:
-            col = {"hot": C["warn"], "cold": C["info"], "smurf": C["accent"], "main": C["muted"]}[kind]
+            if kind == "trader":
+                label, _, why = text.partition("?")  # "win trader? -16 in 2 losses"
+                out.append(chip(label.upper() + "?", C["ink"], C["trade"]) + paint(why, C["trade"], True))
+                continue
+            col = {"hot": C["warn"], "cold": C["info"], "smurf": C["accent"], "main": C["muted"]}.get(kind, C["muted"])
             icon = {"hot": "▲", "cold": "▼"}.get(kind, "")
             out.append(paint(icon + text, col, kind != "main"))
         if memo.get("note"):
@@ -1055,7 +1088,8 @@ class TUI:
                 except (TypeError, ValueError):
                     pass
                 extra = "" if x["mine"] else f"from {x['account']}   "
-                text = paint(fit(x["label"], name_w), C["text"], True) + "  " + \
+                label = AUTO_LABELS.get(x["label"], x["label"]) if x["auto"] else x["label"]
+                text = paint(fit(label, name_w), C["text"], True) + "  " + \
                     paint(extra + when_s + ("   + video" if x["has_video"] else ""), C["muted"])
                 if i == sel:
                     self.focus_line = len(out)
@@ -1222,6 +1256,8 @@ class TUI:
             ("LOOK AND FEEL", None, None, None),
             ("Dark background", p.get("theme_bg", True), "valset's own dark theme (off = your terminal's colours)",
              toggle("theme_bg", True)),
+            ("Background colour", p.get("theme", DEFAULT_THEME), "Enter switches to the next one (" +
+             ", ".join(THEMES) + ")", self.next_theme),
             ("Mouse", p.get("mouse", True), "click tabs, rows and keys; scroll with the wheel", toggle("mouse", True)),
             ("DODGE", None, None, None),
             ("Dodge hotkey", p.get("hotkey_enabled"), f"press {hk} twice in agent select to dodge, even in game",
@@ -1236,6 +1272,12 @@ class TUI:
 
     def option_items(self):
         return [r for r in self.option_rows() if r[3] is not None]
+
+    def next_theme(self):
+        names = list(THEMES)
+        cur = p if (p := self.prefs.get("theme")) in names else DEFAULT_THEME
+        self.set_pref("theme", names[(names.index(cur) + 1) % len(names)])
+        self.toast(f"Background: {self.prefs['theme']}.", "ok")
 
     def next_hotkey(self):
         labels = [h["label"] for h in HOTKEYS]

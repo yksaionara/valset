@@ -26,6 +26,10 @@ QUEUE_NAMES = {"competitive": "Comp", "unrated": "Unrated", "swiftplay": "Swift"
                "deathmatch": "DM", "hurm": "TDM", "ggteam": "Escalate", "premier": "Premier",
                "": "Custom"}
 RECENT_MATCHES = 3  # recent comp games looked at per player for K/D and HS%
+# "win trader?": lost at least WIN_TRADE_GAMES of their last games while dying WIN_TRADE_DIFF
+# or more times over their kills (double-digit negative), like someone throwing on purpose
+WIN_TRADE_DIFF = 10
+WIN_TRADE_GAMES = 2
 MATCH_CACHE = LOCALAPPDATA / "valset" / "matches"
 MATCH_FORMAT = 2  # bump when compact_match keeps something new, so old cache files get refetched
 
@@ -458,7 +462,7 @@ def skin_list(items):
 
 
 def flags(row, prof):
-    """Short hints for one player: streaks, smurf look, off their main agent."""
+    """Short hints for one player: streaks, smurf look, possible win trader, off their main agent."""
     out = []
     form = prof.get("form") or ""
     if len(form) >= 3 and set(form) == {"W"}:
@@ -469,6 +473,10 @@ def flags(row, prof):
     lvl, kd, hs = row["level"], row["kd"], row["hs"]
     if lvl and ((lvl <= 50 and tier >= 18) or (lvl <= 60 and (kd or 0) >= 1.5 and (hs or 0) >= 30)):
         out.append(("smurf", "smurf?"))
+    thrown = [g for g in prof.get("recent") or [] if not g["won"] and g["d"] - g["k"] >= WIN_TRADE_DIFF]
+    if len(thrown) >= WIN_TRADE_GAMES:
+        worst = max(g["d"] - g["k"] for g in thrown)
+        out.append(("trader", f"win trader? -{worst} in {len(thrown)} losses"))
     main = prof.get("main")
     if main and row["agent"] not in ("Picking...", main):
         out.append(("main", f"main {main}"))
