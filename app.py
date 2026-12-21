@@ -23,7 +23,7 @@ PREFS_VERSION = 2  # 2: compact became the default
 DEFAULT_PREFS = {
     "v": PREFS_VERSION, "compact": True, "show_skins": True, "auto_update": True,
     "hotkey_enabled": True, "hotkey": {"ctrl": True, "alt": False, "shift": True, "vk": 0x44, "label": "Ctrl+Shift+D"},
-    "theme_bg": True, "mouse": True,
+    "theme_bg": True, "mouse": True, "splash": True,
 }
 ARM_SECONDS = 3  # second hotkey press must come within this
 SESSION_RETRY = 20  # seconds between looks for a just-finished match in your history

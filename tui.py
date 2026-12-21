@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 
 import app
 import people
+import splash
 import tracker
 import updater
 from valset import VERSION, AppError
@@ -1259,6 +1260,8 @@ class TUI:
             ("Background colour", p.get("theme", DEFAULT_THEME), "Enter switches to the next one (" +
              ", ".join(THEMES) + ")", self.next_theme),
             ("Mouse", p.get("mouse", True), "click tabs, rows and keys; scroll with the wheel", toggle("mouse", True)),
+            ("Startup animation", p.get("splash", True), "plays when valset opens; any key skips it",
+             toggle("splash", True)),
             ("DODGE", None, None, None),
             ("Dodge hotkey", p.get("hotkey_enabled"), f"press {hk} twice in agent select to dodge, even in game",
              toggle("hotkey_enabled")),
@@ -1427,6 +1430,8 @@ class TUI:
         self.con = Console(self.prefs.get("mouse", True), self.prefs.get("theme_bg", True))
         seen, last_frame = None, None
         try:
+            if self.prefs.get("splash", True):
+                splash.play(self.con, C, BG["page"], self.frame)
             while True:
                 while True:
                     try:
