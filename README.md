@@ -36,7 +36,7 @@ Rather not install anything? Download **`valset.exe`** instead and put it in its
 
 Windows SmartScreen may warn you because the exe isn't signed. Click **More info**, then **Run anyway**. If you'd rather run from source, install [Python 3.10+](https://www.python.org/downloads/) and double-click `valset.bat`.
 
-valset runs full-screen in its terminal window, made to sit on a second monitor: drag it there and leave it. The board also fits narrow (portrait) windows. It has its own dark theme: pick **Charcoal** (the default), **Midnight**, **Plum** or **Valorant navy** with **Background colour** in Options, or turn **Dark background** off to use your terminal's colours.
+valset runs full-screen in its terminal window, made to sit on a second monitor: drag it there and leave it. The board also fits narrow (portrait) windows. It has its own dark theme: pick **Charcoal** (the default), **Midnight**, **Plum** or **Valorant navy** with **Background colour** in Options, or turn **Dark background** off to use your terminal's colours. The startup animation takes about two seconds: any key skips it, and **Startup animation** in Options turns it off.
 
 There are four screens: **1 Live**, **2 Players**, **3 Saves** and **4 Options**. Everything works with the mouse: click a tab, click a row to pick it, click it again (or double-click) to open it, and scroll with the wheel. The bottom line always shows the keys you can use right now, and you can click those too.
 
