@@ -454,7 +454,8 @@ impl Live {
         if let Some(g) = done.map(|l| l.game) {
             let rr = g.rr.map(|r| format!("  {r:+} RR")).unwrap_or_default();
             let word = if !g.counts() { "Done" } else if g.won { "Won" } else { "Lost" };
-            self.event(if g.won { Kind::Ok } else { Kind::Info }, format!("{word} {}{rr}", g.score));
+            let up = g.up.as_ref().map(|(_, new)| format!("Ranked up to {}!  ", new.name)).unwrap_or_default();
+            self.event(if g.won { Kind::Ok } else { Kind::Info }, format!("{up}{word} {}{rr}", g.score));
         }
         Ok(())
     }

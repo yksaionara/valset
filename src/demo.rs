@@ -18,10 +18,10 @@ const MAPS: [&str; 8] = ["Ascent", "Bind", "Haven", "Split", "Lotus", "Sunset", 
 type P = (&'static str, i64, i64, i64, i64, f64, i64, &'static str, &'static str, &'static str);
 const POOL: [P; 17] = [
     ("Kiwi#duo", 14, 61, 15, 212, 1.12, 24, "WLW", "Sage", "friend"),
-    ("Sl0wHands#000", 12, 20, 13, 88, 0.71, 14, "LLL", "Reyna", "avoid"),
+    ("Sl0wHands#000", 12, 0, 13, 88, 0.71, 14, "LLL", "Reyna", "avoid"),
     ("mochi#cat", 13, 45, 16, 340, 1.05, 21, "WLL", "Killjoy", "good"),
-    ("throwbot#4you", 13, 15, 16, 140, 0.25, 12, "LLW", "Chamber", "trader"),
-    ("pocketsand#lol", 14, 12, 14, 129, 1.18, 25, "LWW", "Sova", "trio"),
+    ("throwbot#4you", 13, 0, 16, 140, 0.25, 12, "LLW", "Chamber", "trader"),
+    ("pocketsand#lol", 14, 0, 14, 129, 1.18, 25, "LWW", "Sova", "trio"),
     ("pocketlint#lol", 12, 90, 13, 118, 0.92, 19, "LWW", "Viper", "trio"),
     ("pocketwatch#lol", 15, 40, 16, 203, 1.25, 26, "LWW", "Fade", "trio"),
     ("fresh_acct#x1", 19, 44, 19, 23, 1.92, 34, "WWW", "Jett", "smurf"),
@@ -33,7 +33,7 @@ const POOL: [P; 17] = [
     ("brimbo#smoke", 5, 5, 8, 64, 0.88, 17, "LWL", "Brimstone", ""),
     ("tiltproof#zen", 8, 77, 11, 75, 1.0, 19, "WLW", "Skye", ""),
     ("snackbreak#afk", 11, 66, 12, 51, 0.79, 15, "LLL", "Phoenix", ""),
-    ("echo#echo", 17, 2, 19, 310, 1.08, 24, "WWL", "Astra", ""),
+    ("echo#echo", 17, 0, 19, 310, 1.08, 24, "WWL", "Astra", ""),
 ];
 
 /// Small repeatable random numbers; the demo needs variety, not quality.
@@ -79,8 +79,9 @@ struct World {
     seats: Vec<Seat>,
     details: HashMap<String, Arc<Match>>,
     history: HashMap<String, Vec<Hist>>,
-    rr: HashMap<String, i64>,
+    rr: HashMap<String, RrMove>,
     skins: HashMap<String, Skins>,
+    my_tier: i64,
     my_rr: i64,
 }
 
@@ -146,7 +147,8 @@ impl World {
             history: HashMap::new(),
             rr: HashMap::new(),
             skins: HashMap::new(),
-            my_rr: 48,
+            my_tier: 13,
+            my_rr: 86,
         };
         for id in POOL.iter().map(|p| p.0).chain([ME]) {
             let mut s = Skins::new();
@@ -186,7 +188,7 @@ impl World {
             let m = finished(&w.map_url(t), start, &seats, won);
             w.details.insert(mid.clone(), Arc::new(m));
             w.history.entry(ME.into()).or_default().push(Hist { mid: mid.clone(), start });
-            w.rr.insert(mid, rr);
+            w.rr.insert(mid, RrMove { rr, before: 13, after: 13 });
         }
         w
     }
@@ -233,7 +235,7 @@ impl World {
             }
             Step::Select => (self.step, self.until) = (Step::Game, now() + 90.0),
             Step::Game => {
-                let won = rnd() < 0.55;
+                let won = self.round == 1 || rnd() < 0.55; // the first one ranks you up
                 let seats: Vec<_> = self.seats.iter().map(|s| {
                     let p = who(&s.id);
                     let party = if s.id == ME || p.is_some_and(|p| p.9 == "friend") { PARTY.into() } else { s.id.clone() };
@@ -243,8 +245,12 @@ impl World {
                 self.details.insert(self.mid.clone(), Arc::new(finished(&self.map, start, &seats, won)));
                 self.history.entry(ME.into()).or_default().insert(0, Hist { mid: self.mid.clone(), start });
                 let gain = if won { between(15.0, 24.0) } else { -between(12.0, 21.0) } as i64;
-                self.rr.insert(self.mid.clone(), gain);
-                self.my_rr = (self.my_rr + gain).clamp(0, 99);
+                let before = self.my_tier;
+                self.my_rr = (self.my_rr + gain).max(0);
+                if self.my_rr >= 100 && self.my_tier < 23 {
+                    (self.my_tier, self.my_rr) = (self.my_tier + 1, (self.my_rr - 100).max(10));
+                }
+                self.rr.insert(self.mid.clone(), RrMove { rr: gain, before, after: self.my_tier });
                 (self.step, self.until) = (Step::Menus, now() + 30.0);
             }
         }
@@ -352,21 +358,21 @@ impl Api for DemoApi {
     }
     fn mmr(&self, id: &str) -> R<Option<Mmr>> {
         lag();
-        let my_rr = lock(&self.w).my_rr;
+        let (my_tier, my_rr) = { let w = lock(&self.w); (w.my_tier, w.my_rr) };
         Ok(Some(match who(id) {
             Some(p) if p.1 > 0 => {
                 let games = 24 + p.4 % 20;
                 let wins = (games as f64 * (0.5 + (p.5 - 1.0) * 0.18).clamp(0.3, 0.7)) as i64;
-                Mmr { tier: p.1, rr: p.2, peak: p.3, wins, games }
+                Mmr { tier: p.1, rr: p.2, peak: p.3, wins, games, shields: if p.1 % 3 == 0 { 2 } else { 0 } }
             }
             Some(p) => Mmr { peak: p.3, ..Default::default() },
-            None => Mmr { tier: 13, rr: my_rr, peak: 15, wins: 22, games: 41 },
+            None => Mmr { tier: my_tier, rr: my_rr, peak: my_tier.max(15), wins: 22, games: 41, shields: 0 },
         }))
     }
     fn history(&self, id: &str, n: usize) -> R<Vec<Hist>> {
         Ok(lock(&self.w).history.get(id).map(|h| h.iter().take(n).cloned().collect()).unwrap_or_default())
     }
-    fn rr_updates(&self) -> R<HashMap<String, i64>> {
+    fn rr_updates(&self) -> R<HashMap<String, RrMove>> {
         Ok(lock(&self.w).rr.clone())
     }
     fn details(&self, mid: &str) -> R<Option<Arc<Match>>> {

@@ -7,44 +7,22 @@ use crate::live::*;
 use crate::people::{self, Person};
 use crate::saves::{self, Listing, Snap, CATEGORIES};
 use crate::tables;
-use crate::tracker::Player;
 use crate::updater::{self, Release};
 use crate::util::*;
 use serde_json::{json, Value};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
-pub const TEXT: Col = 0xeef2fb;
-pub const MUTED: Col = 0x9aa6bf;
-/// what's selected or can be clicked
-pub const BLUE: Col = 0x7c9ffa;
-/// danger, and players you avoid
-pub const ACCENT: Col = 0xff5d70;
-pub const GOOD: Col = 0x4cf0b0;
-pub const BAD: Col = 0xff6b7d;
-pub const WARN: Col = 0xffc857;
-pub const INFO: Col = 0x5cc8ff;
-pub const TRADE: Col = 0xff9f43;
-pub const SMURF: Col = 0xc792f5;
-pub const INK: Col = 0x0b1218;
-pub const PARTY: [Col; 6] = [0xffb020, 0x4cc3ff, 0xb794ff, 0xff7ac6, 0x5fe3a1, 0xff8a65];
+/// The whole look: light grey type on near-black, and one colour for what matters.
+pub const PAGE: Col = 0x0e0f10;
+pub const TEXT: Col = 0xd9d6cf;
+pub const DIM: Col = 0x85888e;
+pub const DARK: Col = 0x63666c;
+pub const LINE: Col = 0x222426;
+pub const EDGE: Col = 0x3a3c40;
+pub const SEL: Col = 0x1b2732;
+pub const BLUE: Col = 0x8cc7ff;
 
-pub struct Theme {
-    pub name: &'static str,
-    pub page: Col,
-    pub panel: Col,
-    pub sel: Col,
-    pub chip: Col,
-    pub line: Col,
-    pub dim: Col,
-}
-pub const THEMES: [Theme; 5] = [
-    Theme { name: "Night blue", page: 0x0a0f1f, panel: 0x0f1628, sel: 0x1a2540, chip: 0x1c2640, line: 0x273149, dim: 0x5a6683 },
-    Theme { name: "Charcoal", page: 0x131519, panel: 0x1b1e24, sel: 0x262e3a, chip: 0x2b313b, line: 0x2e3540, dim: 0x5c6672 },
-    Theme { name: "Midnight", page: 0x0b0e14, panel: 0x131823, sel: 0x1d2638, chip: 0x232c3d, line: 0x26314a, dim: 0x566278 },
-    Theme { name: "Plum", page: 0x16131b, panel: 0x1f1b26, sel: 0x2e2639, chip: 0x332b40, line: 0x3a3147, dim: 0x675d75 },
-    Theme { name: "Valorant navy", page: 0x0f1923, panel: 0x16232f, sel: 0x1e3345, chip: 0x25394b, line: 0x24384a, dim: 0x4d5c6a },
-];
 /// ctrl, alt, shift, key, label
 const HOTKEYS: [(bool, bool, bool, u32, &str); 6] = [
     (true, false, true, 0x44, "Ctrl+Shift+D"),
@@ -70,7 +48,6 @@ pub enum Act {
     Go(Tab),
     Pick(String),
     Copy(String),
-    Unpick,
     Dodge,
     Note,
     Tag(&'static str),
@@ -135,28 +112,11 @@ pub enum Update {
 
 type Task = Box<dyn FnOnce(&mut Ui) + Send>;
 
-/// A piece of the last frame that's on its way out.
-pub struct Ghost {
-    pub pic: Pic,
-    pub x: i32,
-    pub y: i32,
-    pub drop: i32, // how far it sinks while it fades
-    pub start: f64,
-}
-
 pub struct Ui {
     pub anim: Anim,
-    pub ghosts: Vec<Ghost>,
-    pub sheet: Option<Rect>, // where the open question was drawn
-    pub ripple: Option<(Rect, i32, i32, f64)>,
-    pub tab_dir: f32,
-    pub last_pick: Option<Player>, // still on screen while its details slide away
-    pub greeted: String,           // the match whose first player was picked for you
-    pub base: f32,                 // screen scaling times your own zoom
     pub cv: Canvas,
     pub img: Images,
-    pub u: f32, // pixels per unit: `base`, and more in a big window
-    pub dpi: f32,
+    pub u: f32, // pixels per unit
     pub live: Arc<Live>,
     pub view: View,
     pub demo: Option<Arc<Demo>>,
@@ -189,16 +149,16 @@ pub struct Ui {
 
 fn load_prefs() -> Value {
     let mut p = json!({
-        "v": 4, "show_skins": true, "animations": true, "auto_update": true, "hotkey_enabled": true, "splash": true,
-        "theme": "Night blue", "zoom": 1.0,
+        "v": 5, "show_skins": true, "animations": true, "auto_update": true, "hotkey_enabled": true, "splash": true,
         "hotkey": {"ctrl": true, "alt": false, "shift": true, "vk": 0x44, "label": "Ctrl+Shift+D"},
     });
     let saved: Option<Value> =
         std::fs::read(app_dir().join("valset-window.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
     if let Some(Value::Object(mut o)) = saved {
-        if o.get("v").and_then(|v| v.as_i64()).unwrap_or(0) < 4 {
-            // the look changed completely: start from its own colours
+        if o.get("v").and_then(|v| v.as_i64()).unwrap_or(0) < 5 {
+            // one look and one size now
             o.remove("theme");
+            o.remove("zoom");
             o.remove("v");
         }
         for (k, v) in o {
@@ -209,21 +169,13 @@ fn load_prefs() -> Value {
 }
 
 impl Ui {
-    pub fn new(live: Arc<Live>, demo: Option<Arc<Demo>>, dpi: f32) -> Ui {
+    pub fn new(live: Arc<Live>, demo: Option<Arc<Demo>>, scale: f32) -> Ui {
         let (tx, rx) = channel();
         let mut ui = Ui {
             anim: Anim::new(),
-            ghosts: vec![],
-            sheet: None,
-            ripple: None,
-            tab_dir: 0.0,
-            last_pick: None,
-            greeted: String::new(),
-            base: dpi,
             cv: Canvas::new(),
             img: Images::new(),
-            u: dpi,
-            dpi,
+            u: scale,
             view: live.view(),
             live,
             demo,
@@ -253,7 +205,6 @@ impl Ui {
             tx,
             rx,
         };
-        ui.set_scale(dpi);
         if ui.flag("splash") && ui.flag("animations") {
             ui.splash = Some(now());
         }
@@ -269,24 +220,11 @@ impl Ui {
     pub fn flag(&self, k: &str) -> bool {
         self.prefs[k] == true
     }
-    pub fn theme(&self) -> &'static Theme {
-        THEMES.iter().find(|t| self.prefs["theme"] == t.name).unwrap_or(&THEMES[0])
-    }
     pub fn set_pref(&mut self, k: &str, v: Value) {
         self.prefs[k] = v;
         if let Ok(b) = serde_json::to_vec_pretty(&self.prefs) {
             let _ = write_atomic(&app_dir().join("valset-window.json"), &b);
         }
-    }
-    pub fn set_scale(&mut self, dpi: f32) {
-        self.dpi = dpi;
-        self.base = dpi * self.prefs["zoom"].as_f64().unwrap_or(1.0).clamp(0.6, 2.5) as f32;
-        self.u = self.base;
-    }
-    pub fn zoom(&mut self, up: bool) {
-        let z = self.prefs["zoom"].as_f64().unwrap_or(1.0) + if up { 0.1 } else { -0.1 };
-        self.set_pref("zoom", json!((z.clamp(0.6, 2.5) * 10.0).round() / 10.0));
-        self.set_scale(self.dpi);
     }
     fn apply_hotkey(&mut self) {
         if !self.flag("hotkey_enabled") {
@@ -350,7 +288,7 @@ impl Ui {
         }
         let t = now();
         let mut at = vec![];
-        at.extend(self.toast.as_ref().map(|x| x.2 - 0.25)); // in time to fade it out
+        at.extend(self.toast.as_ref().map(|x| x.2));
         if self.view.armed_until > t {
             return Some(0.0); // the "again?" countdown moves
         }
@@ -405,9 +343,6 @@ impl Ui {
     // ---- moving around
 
     pub fn go(&mut self, t: Tab) {
-        if t != self.tab {
-            self.tab_dir = if t as usize > self.tab as usize { 1.0 } else { -1.0 };
-        }
         self.tab = t;
         self.follow = true;
         match t {
@@ -484,9 +419,7 @@ impl Ui {
             Act::Go(t) => self.go(t),
             Act::Pick(id) => {
                 self.pick = if self.pick.as_ref() == Some(&id) { None } else { Some(id) };
-                self.follow = true; // the details may cover their row
             }
-            Act::Unpick => self.pick = None,
             Act::Copy(name) => {
                 if copy_text(&name) {
                     self.say(Kind::Ok, format!("Copied {name}"));
@@ -664,8 +597,7 @@ impl Ui {
     pub fn mouse_move(&mut self, x: i32, y: i32) -> bool {
         self.mouse = (x, y);
         let h = self.hit_at(x, y);
-        // the artwork in the details follows the mouse
-        std::mem::replace(&mut self.hover, h) != h || (self.last_pick.is_some() && self.flag("animations"))
+        std::mem::replace(&mut self.hover, h) != h
     }
     pub fn click(&mut self, x: i32, y: i32) {
         if self.splash.take().is_some() {
@@ -677,17 +609,10 @@ impl Ui {
             return;
         }
         if let Some(a) = act {
-            if a != Act::None {
-                let r = self.hit_at(x, y).map_or(Rect::default(), |i| self.hits[i].r);
-                self.ripple = Some((r, x, y, self.anim.fake.unwrap_or_else(now)));
-            }
             self.act(a);
         }
     }
-    pub fn wheel(&mut self, up: bool, ctrl: bool) {
-        if ctrl {
-            return self.zoom(up);
-        }
+    pub fn wheel(&mut self, up: bool) {
         let (t, step) = (self.ti(), (60.0 * self.u) as i32);
         self.scroll[t] = (self.scroll[t] + if up { -step } else { step }).clamp(0, self.max_scroll);
     }
@@ -752,7 +677,7 @@ impl Ui {
                     (Some(i), Key::Down) => (i + 1).min(ids.len() - 1),
                     (Some(i), _) => i.saturating_sub(1),
                 };
-                (self.pick, self.follow) = (Some(ids[n].clone()), true);
+                self.pick = Some(ids[n].clone());
             }
             Key::Esc => self.pick = None,
             Key::Char('r') if ids.is_empty() => self.act(Act::Refresh),
@@ -789,7 +714,7 @@ impl Ui {
     }
 }
 
-// ---- the Options screen's rows: icon, label, what a click does
+// ---- the Options screen's rows
 
 /// A line in Options: `flag` is the on/off setting it shows, if it is one.
 pub struct OptionRow {
@@ -803,13 +728,9 @@ fn toggle(ui: &mut Ui, k: &str) {
     let v = !ui.flag(k);
     ui.set_pref(k, json!(v));
 }
-pub const OPTIONS: [OptionRow; 8] = [
+pub const OPTIONS: [OptionRow; 7] = [
     OptionRow { name: "Animations", about: "Smooth movement everywhere", flag: "animations", run: |ui| toggle(ui, "animations") },
     OptionRow { name: "Gun skins", about: "Show everyone's Vandal and Phantom", flag: "show_skins", run: |ui| toggle(ui, "show_skins") },
-    OptionRow { name: "Background", about: "Click for another colour", flag: "", run: |ui| {
-        let i = THEMES.iter().position(|t| t.name == ui.theme().name).unwrap_or(0);
-        ui.set_pref("theme", json!(THEMES[(i + 1) % THEMES.len()].name));
-    } },
     OptionRow { name: "Startup animation", about: "Plays when valset opens, any key skips it", flag: "splash", run: |ui| toggle(ui, "splash") },
     OptionRow { name: "Dodge hotkey", about: "Press it twice in agent select to leave the match", flag: "hotkey_enabled", run: |ui| {
         toggle(ui, "hotkey_enabled");

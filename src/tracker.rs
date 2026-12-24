@@ -43,8 +43,14 @@ pub struct Game {
     pub queue: String,
     pub start: i64,
     pub rr: Option<i64>,
+    /// this match ranked you up: your old rank and the new one
+    pub up: Option<(Rank, Rank)>,
 }
 impl Game {
+    fn moved(&mut self, m: Option<&RrMove>, t: &Tables) {
+        self.rr = m.map(|m| m.rr);
+        self.up = m.filter(|m| m.ranked_up()).map(|m| (rank(t, m.before, 0), rank(t, m.after, 0)));
+    }
     pub fn kda(&self) -> String {
         format!("{}/{}/{}", self.k, self.d, self.a)
     }
@@ -83,6 +89,7 @@ pub fn player_game(d: &Match, mid: &str, id: &str, t: &Tables) -> Option<Game> {
         queue: d.info.queue.clone().unwrap_or_default(),
         start: d.info.game_start_millis.unwrap_or(0),
         rr: None,
+        up: None,
     })
 }
 
@@ -139,6 +146,26 @@ pub fn rank(t: &Tables, tier: i64, rr: i64) -> Rank {
     Rank { tier, name: t.tier_name(tier), rr, icon: t.tier_icon(tier) }
 }
 
+/// Their rank could change in this very match.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Brink {
+    /// a win could rank them up
+    Up,
+    /// a loss drops them a rank
+    Down,
+}
+/// A win gives around 20 RR, and 100 is the next rank. A loss never takes you below 0 RR, so only
+/// someone already at 0, with no shield left, can drop. Iron 1 can't, and from Immortal up a rank
+/// isn't 100 RR any more.
+const WIN_RR: i64 = 20;
+pub fn brink(m: &Mmr) -> Option<Brink> {
+    match m.tier {
+        3..=23 if m.rr >= 100 - WIN_RR => Some(Brink::Up),
+        4..=24 if m.rr == 0 && m.shields == 0 => Some(Brink::Down),
+        _ => None,
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum Flag {
     Hot(usize),
@@ -167,6 +194,8 @@ pub struct Player {
     pub loading: bool,
     pub stats_loading: bool,
     pub rank: Option<Rank>,
+    pub brink: Option<Brink>,
+    pub shields: i64,
     pub peak: Option<Rank>,
     pub wr: Option<i64>,
     pub games: i64,
@@ -335,6 +364,8 @@ pub fn board(s: &Snap, t: &Tables, memo: impl Fn(&str) -> Memo) -> Board {
                 loading: prof.mmr.is_none(),
                 stats_loading: prof.stats.is_none(),
                 rank: m.as_ref().map(|m| rank(t, m.tier, m.rr)),
+                brink: m.as_ref().and_then(brink),
+                shields: m.as_ref().map_or(0, |m| m.shields),
                 peak: m.as_ref().map(|m| rank(t, m.peak, 0)),
                 wr: m.as_ref().and_then(|m| pct(m.wins, m.games)),
                 games: m.as_ref().map_or(0, |m| m.games),
@@ -406,6 +437,14 @@ pub struct Tonight {
     pub newest: Option<String>,
     pub last: Option<Recap>,
 }
+impl Tonight {
+    /// The rank up your newest match tonight gave you: its id, your old rank and the new one.
+    pub fn rank_up(&self) -> Option<(&str, &Rank, &Rank)> {
+        let g = self.games.first()?;
+        let (old, new) = g.up.as_ref()?;
+        (self.rank.as_ref()?.tier == new.tier).then_some((g.mid.as_str(), old, new))
+    }
+}
 
 /// Your ranked games back to back with no long break, the RR they gave, and a recap of the newest one.
 /// `names` holds the players whose names you were allowed to see.
@@ -423,7 +462,7 @@ pub fn session(api: &dyn Api, names: &HashMap<String, String>, t: &Tables) -> R<
         }
         prev = h.start as f64;
         if let Some(mut g) = api.details(&h.mid)?.and_then(|d| player_game(&d, &h.mid, me, t)) {
-            g.rr = rr.get(&h.mid).copied();
+            g.moved(rr.get(&h.mid), t);
             out.games.push(g);
         }
     }
@@ -436,16 +475,16 @@ pub fn session(api: &dyn Api, names: &HashMap<String, String>, t: &Tables) -> R<
         out.next_rank = (m.tier > 2 && m.tier < 24).then(|| rank(t, m.tier + 1, 0));
     }
     if let Some(h) = hist.first() {
-        out.last = recap(api, &h.mid, rr.get(&h.mid).copied(), names, t)?;
+        out.last = recap(api, &h.mid, rr.get(&h.mid), names, t)?;
     }
     Ok(out)
 }
 
-fn recap(api: &dyn Api, mid: &str, rr: Option<i64>, names: &HashMap<String, String>, t: &Tables) -> R<Option<Recap>> {
+fn recap(api: &dyn Api, mid: &str, rr: Option<&RrMove>, names: &HashMap<String, String>, t: &Tables) -> R<Option<Recap>> {
     let me = &api.session().puuid;
     let Some(d) = api.details(mid)? else { return Ok(None) };
     let Some(mut game) = player_game(&d, mid, me, t) else { return Ok(None) };
-    game.rr = rr;
+    game.moved(rr, t);
     let mine = d.players.iter().find(|p| &p.subject == me).and_then(|p| p.team_id.clone());
     let (mut mate, mut enemy): (Option<Top>, Option<Top>) = (None, None);
     let mut better = 0;
@@ -508,6 +547,26 @@ mod tests {
         assert!(flags(&player(vec![], 58, 19, 1.0, 20), &t).is_empty());
     }
 
+    #[test]
+    fn who_could_change_rank_this_match() {
+        let b = |tier, rr, shields| brink(&Mmr { tier, rr, shields, ..Default::default() });
+        assert_eq!([b(12, 80, 0), b(23, 99, 0)], [Some(Brink::Up); 2]);
+        assert_eq!([b(13, 0, 0), b(12, 0, 0), b(24, 0, 0)], [Some(Brink::Down); 3]);
+        // too far off, at 0 RR with a shield left, Iron 1, Immortal and up, unranked
+        assert_eq!([b(12, 79, 0), b(13, 1, 0), b(12, 0, 1), b(3, 0, 0), b(25, 90, 0), b(27, 400, 0), b(0, 0, 0)], [None; 7]);
+    }
+
+    #[test]
+    fn rank_up_shows_until_the_next_match() {
+        let t = Tables::default();
+        let up = Game { mid: "a".into(), up: Some((rank(&t, 13, 0), rank(&t, 14, 0))), ..Default::default() };
+        let mut s = Tonight { games: vec![up.clone()], rank: Some(rank(&t, 14, 11)), ..Default::default() };
+        assert_eq!(s.rank_up().map(|u| (u.0, u.1.tier, u.2.tier)), Some(("a", 13, 14)));
+        s.rank = Some(rank(&t, 13, 90)); // Riot hasn't caught up
+        assert!(s.rank_up().is_none());
+        (s.rank, s.games) = (Some(rank(&t, 14, 30)), vec![Game::default(), up]);
+        assert!(s.rank_up().is_none());
+    }
     #[test]
     fn even_teams_are_fifty_fifty() {
         let side = |tier| Side { mine: true, avg: None, players: vec![player(vec![], 100, tier, 1.0, 20); 5] };

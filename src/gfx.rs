@@ -20,9 +20,6 @@ impl Rect {
     pub fn has(&self, x: i32, y: i32) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
-    pub fn inset(&self, n: i32) -> Rect {
-        rect(self.x + n, self.y + n, self.w - 2 * n, self.h - 2 * n)
-    }
     pub fn right(&self) -> i32 {
         self.x + self.w
     }
@@ -48,8 +45,6 @@ pub fn mix(a: Col, b: Col, f: f32) -> Col {
 pub enum Face {
     Text,
     Bold,
-    /// Windows' own icon font
-    Icon,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Align {
@@ -65,24 +60,8 @@ pub struct Pic {
     pub px: Vec<u32>,
 }
 
-impl Pic {
-    /// The picture's own colour: what its strongest-coloured pixels average out to.
-    pub fn mood(&self) -> Col {
-        let (mut sum, mut n) = ([0f32; 3], 1.0);
-        for p in self.px.iter().step_by(37).filter(|p| *p >> 24 > 200) {
-            let c = [p >> 16 & 255, p >> 8 & 255, p & 255].map(|v| v as f32);
-            let hi = c[0].max(c[1]).max(c[2]);
-            let w = (hi - c[0].min(c[1]).min(c[2])) / 255.0;
-            let w = w * w;
-            (0..3).for_each(|i| sum[i] += c[i] * w);
-            n += w;
-        }
-        let hi = sum[0].max(sum[1]).max(sum[2]).max(1.0);
-        let k = 170.0 / hi * (n > 1.5) as i32 as f32;
-        let ch = |i: usize| (sum[i] * k) as u32;
-        if k == 0.0 { 0x3a5fd0 } else { ch(0) << 16 | ch(1) << 8 | ch(2) }
-    }
-}
+/// The logo's squares on a 5 by 5 grid: a V, and its tip (the last one) in the accent colour.
+pub const LOGO: [(i32, i32); 9] = [(0, 0), (4, 0), (0, 1), (4, 1), (1, 2), (3, 2), (1, 3), (3, 3), (2, 4)];
 
 pub struct Canvas {
     pub w: i32,
@@ -239,183 +218,29 @@ impl Canvas {
         }
     }
 
-    pub fn round(&self, r: Rect, rad: i32, c: Col, a: f32) {
-        let n = rad.min(r.w / 2).min(r.h / 2).max(0);
-        let f = |x: f32, y: f32| a * (0.5 - box_dist(r, rad as f32, x, y)).clamp(0.0, 1.0);
-        // only the corners need the slow way
-        for (x, y) in [(r.x, r.y), (r.right() - n, r.y), (r.x, r.bottom() - n), (r.right() - n, r.bottom() - n)] {
-            self.shade(rect(x, y, n, n), c, f);
-        }
-        self.tint(rect(r.x + n, r.y, r.w - 2 * n, n), c, a);
-        self.tint(rect(r.x + n, r.bottom() - n, r.w - 2 * n, n), c, a);
-        self.tint(rect(r.x, r.y + n, r.w, r.h - 2 * n), c, a);
-    }
-
-    /// The outline of a rounded box, see-through by `a`.
-    pub fn ring_box(&self, r: Rect, rad: i32, th: f32, c: Col, a: f32) {
-        let f = |x: f32, y: f32| {
-            let d = box_dist(r, rad as f32, x, y);
-            a * (0.5 - d).clamp(0.0, 1.0) * (d + th + 0.5).clamp(0.0, 1.0)
-        };
-        let n = (rad.max(th.ceil() as i32) + 1).min(r.h / 2).min(r.w / 2).max(0);
-        self.shade(rect(r.x, r.y, r.w, n), c, f);
-        self.shade(rect(r.x, r.bottom() - n, r.w, n), c, f);
-        let e = th.ceil() as i32 + 1;
-        self.shade(rect(r.x, r.y + n, e, r.h - 2 * n), c, f);
-        self.shade(rect(r.right() - e, r.y + n, e, r.h - 2 * n), c, f);
-    }
-
-    pub fn dot(&self, cx: f32, cy: f32, rad: f32, c: Col) {
-        let r = around(cx, cy, rad);
-        self.shade(r, c, |x, y| (rad + 0.5 - (x - cx).hypot(y - cy)).clamp(0.0, 1.0));
-    }
-
-    /// The valset crosshair. `sweep` (0..1) draws the ring round from the top; the four lines sit
-    /// `out` radii further from the middle and the dot is `dot` times its size.
-    pub fn logo(&self, at: (f32, f32), rad: f32, ring: Col, line: Col, a: f32, sweep: f32, out: f32, dot: f32) {
-        let (cx, cy) = at;
-        let th = rad * 0.2;
-        self.shade(around(cx, cy, rad * 1.05), ring, |x, y| {
-            let (dx, dy) = (x - cx, y - cy);
-            let d = dx.hypot(dy);
-            let mut band = (0.5 + th - (d - rad * 0.8).abs()).clamp(0.0, 1.0);
-            if band > 0.0 {
-                band *= (dx.abs().min(dy.abs()) - rad * 0.16 + 0.5).clamp(0.0, 1.0);
-                if sweep < 1.0 {
-                    let turn = (dx.atan2(-dy) / std::f32::consts::TAU).rem_euclid(1.0);
-                    band *= ((sweep - turn) * 40.0).clamp(0.0, 1.0);
-                }
-            }
-            a * band.max((rad * 0.18 * dot + 0.5 - d).clamp(0.0, 1.0) * dot.min(1.0))
-        });
-        let (w, half, mid) = (rad * 0.1, rad * 0.27, rad * (0.85 + out));
-        let b = |x: f32, y: f32, hw: f32, hh: f32| {
-            rect((x - hw).floor() as i32 - 1, (y - hh).floor() as i32 - 1, (hw * 2.0) as i32 + 4, (hh * 2.0) as i32 + 4)
-        };
-        for (x, y, hw, hh) in [(cx, cy - mid, w, half), (cx, cy + mid, w, half), (cx - mid, cy, half, w), (cx + mid, cy, half, w)] {
-            self.shade(b(x, y, hw, hh), line, |px, py| {
-                a * (hw + 0.5 - (px - x).abs()).clamp(0.0, 1.0) * (hh + 0.5 - (py - y).abs()).clamp(0.0, 1.0)
-            });
+    /// The logo with squares of `s` pixels, faded by `a`.
+    pub fn logo(&self, x: i32, y: i32, s: i32, a: f32) {
+        for (i, (cx, cy)) in LOGO.into_iter().enumerate() {
+            let c = if i + 1 == LOGO.len() { crate::ui::BLUE } else { crate::ui::TEXT };
+            self.tint(rect(x + cx * s, y + cy * s, s, s), c, a);
         }
     }
-
-    /// Soft light: strongest in the middle, gone at `rad`.
-    pub fn glow(&self, cx: f32, cy: f32, rad: f32, c: Col, a: f32) {
-        if a < 0.005 {
-            return;
+    /// A hollow box.
+    pub fn outline(&self, r: Rect, th: i32, c: Col) {
+        for e in [rect(r.x, r.y, r.w, th), rect(r.x, r.bottom() - th, r.w, th), rect(r.x, r.y, th, r.h), rect(r.right() - th, r.y, th, r.h)] {
+            self.fill(e, c);
         }
-        let k = 1.0 / (rad * rad);
-        self.shade(around(cx, cy, rad), c, |x, y| {
-            let q = (1.0 - ((x - cx) * (x - cx) + (y - cy) * (y - cy)) * k).max(0.0);
-            a * q * q
-        });
     }
-    /// A thin circle.
-    pub fn circle(&self, cx: f32, cy: f32, rad: f32, th: f32, c: Col, a: f32) {
-        if a < 0.005 {
-            return;
-        }
-        let (lo, hi) = ((rad - th).max(0.0).powi(2), (rad + th + 1.0).powi(2));
-        self.shade(around(cx, cy, rad + th), c, |x, y| {
-            let q = (x - cx) * (x - cx) + (y - cy) * (y - cy);
-            if q < lo || q > hi { 0.0 } else { a * (th * 0.5 + 0.5 - (q.sqrt() - rad).abs()).clamp(0.0, 1.0) }
-        });
-    }
-    pub fn disc(&self, cx: f32, cy: f32, rad: f32, c: Col, a: f32) {
-        self.shade(around(cx, cy, rad), c, |x, y| a * (rad + 0.5 - (x - cx).hypot(y - cy)).clamp(0.0, 1.0));
-    }
-    /// A small arrow head pointing right.
-    pub fn arrow(&self, r: Rect, c: Col, a: f32) {
+    /// A small triangle pointing up or down.
+    pub fn tri(&self, r: Rect, up: bool, c: Col) {
         self.shade(r, c, |x, y| {
-            let half = r.h as f32 / 2.0 * (1.0 - (x - r.x as f32) / r.w as f32);
-            a * (half + 0.5 - (y - r.y as f32 - r.h as f32 / 2.0).abs()).clamp(0.0, 1.0)
+            let f = (y - r.y as f32) / r.h as f32;
+            let half = r.w as f32 / 2.0 * if up { f } else { 1.0 - f };
+            (half + 0.5 - (x - r.x as f32 - r.w as f32 / 2.0).abs()).clamp(0.0, 1.0)
         });
-    }
-    /// Fade from `a0` of the colour on the left to `a1` on the right.
-    pub fn fade(&self, r: Rect, c: Col, a0: f32, a1: f32) {
-        self.shade(r, c, |x, _| a0 + (a1 - a0) * (x - r.x as f32) / r.w.max(1) as f32);
-    }
-
-    /// Fade from `a0` of the colour at the top to `a1` at the bottom.
-    pub fn fade_down(&self, r: Rect, c: Col, a0: f32, a1: f32) {
-        for y in r.y.max(0)..r.bottom().min(self.h) {
-            self.tint(rect(r.x, y, r.w, 1), c, a0 + (a1 - a0) * (y - r.y) as f32 / r.h.max(1) as f32);
-        }
     }
 
     // ---- pictures
-
-    /// A copy of what's on the canvas now, to fade out later.
-    pub fn grab(&self, r: Rect) -> (Pic, i32, i32) {
-        let x = r.x.clamp(0, self.w);
-        let y = r.y.clamp(0, self.h);
-        let (w, h) = ((r.right().min(self.w) - x).max(0), (r.bottom().min(self.h) - y).max(0));
-        let mut px = Vec::with_capacity((w * h) as usize);
-        for yy in y..y + h {
-            px.extend(self.row(yy, x, x + w).iter().map(|p| p | 0xff000000));
-        }
-        (Pic { w, h, px }, x, y)
-    }
-
-    /// A streak of light running over a picture, and only over it. `at` goes from 0 to 1.
-    pub fn glint(&self, p: &Pic, x: i32, y: i32, at: f32, a: f32) {
-        if at <= 0.0 || at >= 1.0 {
-            return;
-        }
-        let (x0, y0, x1, y1) = self.visible(rect(x, y, p.w, p.h));
-        if x0 >= x1 {
-            return;
-        }
-        let w = (p.w as f32 * 0.14).max(4.0);
-        let mid = -w - p.h as f32 * 0.5 + at * (p.w as f32 + 2.0 * w + p.h as f32 * 0.5);
-        for yy in y0..y1 {
-            let c = mid + (p.h - (yy - y)) as f32 * 0.5;
-            for (i, d) in self.row(yy, x0, x1).iter_mut().enumerate() {
-                let xx = x0 + i as i32 - x;
-                let l = 1.0 - (xx as f32 - c).abs() / w;
-                if l > 0.0 {
-                    let cover = (p.px[((yy - y) * p.w + xx) as usize] >> 24) as f32 / 255.0;
-                    *d = mix(*d & 0xffffff, 0xffffff, a * l * l * cover);
-                }
-            }
-        }
-    }
-
-    /// A picture at any size and position, smooth enough to move by less than a pixel.
-    pub fn sprite(&self, p: &Pic, cx: f32, cy: f32, scale: f32, alpha: f32) {
-        let (w, h) = (p.w as f32 * scale, p.h as f32 * scale);
-        let (l, t) = (cx - w / 2.0, cy - h / 2.0);
-        if scale <= 0.01 || alpha < 0.005 {
-            return;
-        }
-        if (scale - 1.0).abs() < 0.001 && (l - l.round()).abs() < 0.02 && (t - t.round()).abs() < 0.02 {
-            return self.pic(p, l.round() as i32, t.round() as i32, alpha);
-        }
-        let (x0, y0, x1, y1) = self.visible(rect(l.floor() as i32, t.floor() as i32, w.ceil() as i32 + 1, h.ceil() as i32 + 1));
-        if x0 >= x1 {
-            return;
-        }
-        let k = (alpha.clamp(0.0, 1.0) * 256.0) as u32;
-        let at = |x: i32, y: i32| if x < 0 || y < 0 || x >= p.w || y >= p.h { 0 } else { p.px[(y * p.w + x) as usize] };
-        let step = 1.0 / scale;
-        for y in y0..y1 {
-            let v = (y as f32 + 0.5 - t) * step - 0.5;
-            let (vi, vf) = (v.floor() as i32, ((v - v.floor()) * 256.0) as u32);
-            for (i, d) in self.row(y, x0, x1).iter_mut().enumerate() {
-                let u = ((x0 + i as i32) as f32 + 0.5 - l) * step - 0.5;
-                let (ui, uf) = (u.floor() as i32, ((u - u.floor()) * 256.0) as u32);
-                let q = [at(ui, vi), at(ui + 1, vi), at(ui, vi + 1), at(ui + 1, vi + 1)];
-                if q == [0; 4] {
-                    continue;
-                }
-                let w = [(256 - uf) * (256 - vf), uf * (256 - vf), (256 - uf) * vf, uf * vf];
-                let ch = |s: u32| (0..4).map(|n| (q[n] >> s & 255) * (w[n] >> 4)).sum::<u32>() / 4096 * k >> 8;
-                let left = 255 - ch(24).min(255);
-                let out = |s: u32| (ch(s) + (*d >> s & 255) * left / 255).min(255) << s;
-                *d = out(16) | out(8) | out(0);
-            }
-        }
-    }
 
     pub fn pic(&self, p: &Pic, x: i32, y: i32, alpha: f32) {
         let (x0, y0, x1, y1) = self.visible(rect(x, y, p.w, p.h));
@@ -446,16 +271,29 @@ impl Canvas {
         }
         let f = *fonts.entry((face, size)).or_insert_with(|| {
             let (name, weight) = match face {
-                Face::Text => ("Segoe UI", 400),
-                Face::Bold => ("Segoe UI Semibold", 600),
-                Face::Icon => ("Segoe MDL2 Assets", 400),
+                Face::Text => ("Cascadia Mono", 400),
+                Face::Bold => ("Cascadia Mono SemiBold", 600),
             };
-            // smooth grey edges for icons, sharper ClearType for text
-            let quality = if matches!(face, Face::Text | Face::Bold) { CLEARTYPE_QUALITY } else { ANTIALIASED_QUALITY };
-            unsafe {
+            let make = |name: &str| unsafe {
                 CreateFontW(-size, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as _, OUT_DEFAULT_PRECIS as _,
-                            CLIP_DEFAULT_PRECIS as _, quality as _, 0, wide(name).as_ptr())
+                            CLIP_DEFAULT_PRECIS as _, CLEARTYPE_QUALITY as _, 0, wide(name).as_ptr())
+            };
+            let f = make(name);
+            // Windows 10 may not have it, and would quietly pick a font that isn't monospaced
+            let mut got = [0u16; 64];
+            let n = unsafe {
+                SelectObject(self.dc, f as HGDIOBJ);
+                GetTextFaceW(self.dc, 64, got.as_mut_ptr())
+            };
+            if String::from_utf16_lossy(&got[..n.max(0) as usize]).starts_with("Cascadia") {
+                return f;
             }
+            let other = make("Consolas");
+            unsafe {
+                SelectObject(self.dc, other as HGDIOBJ);
+                DeleteObject(f as HGDIOBJ);
+            }
+            other
         });
         unsafe { SelectObject(self.dc, f as HGDIOBJ) };
     }
@@ -469,12 +307,10 @@ impl Canvas {
         let mut b = wide(s);
         b.pop(); // DrawText gets the length instead of a trailing zero
         let how = match al { Align::Left => DT_LEFT, Align::Center => DT_CENTER, Align::Right => DT_RIGHT };
-        let icon = face == Face::Icon;
-        let cut = if icon { DT_NOCLIP } else { DT_END_ELLIPSIS };
         let mut rc = RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() };
         unsafe {
             SetTextColor(self.dc, (c & 0xff) << 16 | c & 0xff00 | c >> 16);
-            DrawTextW(self.dc, b.as_mut_ptr(), b.len() as i32, &mut rc, how | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | cut);
+            DrawTextW(self.dc, b.as_mut_ptr(), b.len() as i32, &mut rc, how | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
         }
         self.pending.set(true);
     }
@@ -498,19 +334,4 @@ impl Drop for Canvas {
             DeleteDC(self.dc);
         }
     }
-}
-
-fn around(cx: f32, cy: f32, rad: f32) -> Rect {
-    let (x, y) = ((cx - rad - 1.0).floor() as i32, (cy - rad - 1.0).floor() as i32);
-    let n = (rad * 2.0).ceil() as i32 + 3;
-    rect(x, y, n, n)
-}
-
-/// Distance from a rounded box's edge: negative inside.
-fn box_dist(r: Rect, rad: f32, x: f32, y: f32) -> f32 {
-    let (hw, hh) = (r.w as f32 / 2.0, r.h as f32 / 2.0);
-    let rad = rad.min(hw).min(hh);
-    let dx = (x - r.x as f32 - hw).abs() - hw + rad;
-    let dy = (y - r.y as f32 - hh).abs() - hh + rad;
-    dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - rad
 }

@@ -41,11 +41,6 @@ pub fn ease_in_out(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
     if x < 0.5 { 4.0 * x * x * x } else { 1.0 - (2.0 - 2.0 * x).powi(3) / 2.0 }
 }
-/// Goes a little past the end and settles back.
-pub fn ease_pop(x: f32) -> f32 {
-    let y = x.clamp(0.0, 1.0) - 1.0;
-    1.0 + 2.7 * y * y * y + 1.7 * y * y
-}
 pub fn lerp(a: f32, b: f32, f: f32) -> f32 {
     a + (b - a) * f
 }

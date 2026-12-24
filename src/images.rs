@@ -15,8 +15,6 @@ pub enum Fit {
     Contain,
     /// fill the box and cut off what sticks out
     Cover,
-    /// head and shoulders out of an agent's full-size artwork
-    Bust,
 }
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct Key {
@@ -154,17 +152,9 @@ fn scale(p: &Pic, k: &Key) -> Pic {
             let (w, h) = (((k.w as f64 * f) as i32).clamp(1, p.w), ((k.h as f64 * f) as i32).clamp(1, p.h));
             ((p.w - w) / 2, (p.h - h) / 2, w, h)
         }
-        Fit::Bust => {
-            // faces sit in the middle, a bit under a fifth of the way down
-            let w = p.w * 32 / 100;
-            let h = (w as f64 * k.h as f64 / k.w as f64) as i32;
-            let (w, h) = if h > p.h { ((p.h as f64 * k.w as f64 / k.h as f64) as i32, p.h) } else { (w, h) };
-            let y = (p.h * 21 / 100 - h * 45 / 100).clamp(0, p.h - h);
-            ((p.w - w) / 2, y, w.max(1), h.max(1))
-        }
     };
     let (w, h) = match k.fit {
-        Fit::Cover | Fit::Bust => (k.w, k.h),
+        Fit::Cover => (k.w, k.h),
         Fit::Contain => {
             let f = (k.w as f64 / from.2 as f64).min(k.h as f64 / from.3 as f64);
             (((from.2 as f64 * f).round() as i32).clamp(1, k.w), ((from.3 as f64 * f).round() as i32).clamp(1, k.h))

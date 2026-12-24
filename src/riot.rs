@@ -308,6 +308,21 @@ pub struct Mmr {
     pub peak: i64,
     pub wins: i64,
     pub games: i64,
+    /// losses at 0 RR that still won't drop them a rank
+    pub shields: i64,
+}
+/// What a ranked match did to your RR and rank.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct RrMove {
+    pub rr: i64,
+    pub before: i64,
+    pub after: i64,
+}
+impl RrMove {
+    /// Getting a first rank out of placements isn't ranking up.
+    pub fn ranked_up(&self) -> bool {
+        self.before > 2 && self.after > self.before
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Hist {
@@ -327,7 +342,7 @@ pub trait Api: Send + Sync {
     fn names(&self, ids: &[String]) -> R<HashMap<String, String>>;
     fn mmr(&self, id: &str) -> R<Option<Mmr>>;
     fn history(&self, id: &str, n: usize) -> R<Vec<Hist>>;
-    fn rr_updates(&self) -> R<HashMap<String, i64>>;
+    fn rr_updates(&self) -> R<HashMap<String, RrMove>>;
     fn details(&self, mid: &str) -> R<Option<Arc<Match>>>;
 }
 
@@ -435,6 +450,15 @@ fn find_acts(content: &Value) -> Option<Acts> {
     Some(Acts { now, old })
 }
 
+/// match id -> what it did to your rank, from Riot's list of your last ranked matches.
+fn read_moves(v: &Value) -> HashMap<String, RrMove> {
+    let one = |m: &Value| {
+        let n = |k: &str| m[k].as_i64().unwrap_or(0);
+        Some((text(m, "MatchID")?, RrMove { rr: m["RankedRatingEarned"].as_i64()?, before: n("TierBeforeUpdate"), after: n("TierAfterUpdate") }))
+    };
+    v["Matches"].as_array().into_iter().flatten().filter_map(one).collect()
+}
+
 /// Rank, peak and wins from Riot's reply about one player.
 fn read_mmr(v: &Value, acts: &Acts) -> Mmr {
     let seasons = &v["QueueSkills"]["competitive"]["SeasonalInfoBySeasonID"];
@@ -454,7 +478,9 @@ fn read_mmr(v: &Value, acts: &Acts) -> Mmr {
     if last["SeasonID"] == acts.now.as_str() && after > 0 && after != tier {
         (tier, rr) = (after, last["RankedRatingAfterUpdate"].as_i64().unwrap_or(0));
     }
-    Mmr { tier, rr, peak: peak.max(tier), wins: n("NumberOfWinsWithPlacements"), games: n("NumberOfGames") }
+    // only the first tier of a rank has shields; if Riot doesn't say how many are left, assume both
+    let shields = if tier > 2 && tier % 3 == 0 { v["DerankProtectedGamesRemaining"].as_i64().unwrap_or(2) } else { 0 };
+    Mmr { tier, rr, peak: peak.max(tier), wins: n("NumberOfWinsWithPlacements"), games: n("NumberOfGames"), shields }
 }
 
 fn rows(list: &Value, team: Option<&str>) -> Vec<Row> {
@@ -562,14 +588,12 @@ impl Api for RealApi {
         Ok(v["History"].as_array().into_iter().flatten().filter_map(one).collect())
     }
 
-    /// match id -> RR earned, for your last few competitive games
-    fn rr_updates(&self) -> R<HashMap<String, i64>> {
+    fn rr_updates(&self) -> R<HashMap<String, RrMove>> {
         let v = self.get(format!(
             "{}/mmr/v1/players/{}/competitiveupdates?startIndex=0&endIndex=15&queue=competitive",
             self.pd, self.s.puuid
         ))?;
-        let one = |m: &Value| Some((text(m, "MatchID")?, m["RankedRatingEarned"].as_i64()?));
-        Ok(v["Matches"].as_array().into_iter().flatten().filter_map(one).collect())
+        Ok(read_moves(&v))
     }
 
     /// Finished matches never change, so they're kept on disk: players you've already seen
@@ -629,6 +653,21 @@ mod tests {
     }
 
     #[test]
+    fn spots_a_rank_up() {
+        let m = read_moves(&json!({"Matches": [
+            {"MatchID": "up", "RankedRatingEarned": 21, "TierBeforeUpdate": 13, "TierAfterUpdate": 14},
+            {"MatchID": "same", "RankedRatingEarned": 18, "TierBeforeUpdate": 13, "TierAfterUpdate": 13},
+            {"MatchID": "down", "RankedRatingEarned": -17, "TierBeforeUpdate": 14, "TierAfterUpdate": 13},
+            {"MatchID": "placed", "RankedRatingEarned": 0, "TierBeforeUpdate": 0, "TierAfterUpdate": 13},
+            {"MatchID": "bare", "RankedRatingEarned": 5},
+            {"MatchID": "pending"},
+        ]}));
+        assert_eq!(m["up"], RrMove { rr: 21, before: 13, after: 14 });
+        assert!(m["up"].ranked_up());
+        assert!(!["same", "down", "placed", "bare"].iter().any(|k| m[*k].ranked_up()));
+        assert!(!m.contains_key("pending")); // no RR yet
+    }
+    #[test]
     fn last_game_decides_the_rank() {
         let m = read_mmr(&reply(24, 23, "now"), &acts());
         assert_eq!((m.tier, m.rr, m.peak), (23, 70, 24)); // dropped from Immortal 1 to Ascendant 3
@@ -636,6 +675,18 @@ mod tests {
         assert_eq!((m.tier, m.rr), (24, 10)); // a game from another act says nothing about now
         let m = read_mmr(&reply(0, 0, "now"), &acts());
         assert_eq!((m.tier, m.peak), (0, 0));
+    }
+
+    #[test]
+    fn shields_only_count_in_the_first_tier() {
+        let left = |tier: i64, n: Option<i64>| {
+            let mut v = reply(tier, tier, "now");
+            if let Some(n) = n {
+                v["DerankProtectedGamesRemaining"] = n.into();
+            }
+            read_mmr(&v, &acts()).shields
+        };
+        assert_eq!([left(12, Some(2)), left(12, Some(0)), left(12, None), left(13, Some(2)), left(13, None)], [2, 0, 2, 0, 0]);
     }
 
     #[test]

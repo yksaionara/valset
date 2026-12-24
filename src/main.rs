@@ -32,6 +32,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 thread_local!(static UI: RefCell<Option<Ui>> = const { RefCell::new(None) });
 thread_local!(static MOVING: Cell<bool> = const { Cell::new(false) }); // the last frame wants another one
+/// A title bar with close and minimise, and no way to resize.
+const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 const TIMER: usize = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -75,18 +77,18 @@ fn window(demo: bool) -> i32 {
         };
         RegisterClassW(&wc);
         let title = wide(if demo { "valset demo" } else { "valset" });
-        let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
-                                   440, 560, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null());
+        let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), STYLE, CW_USEDEFAULT, CW_USEDEFAULT,
+                                   screens::W, screens::H, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null());
         if hwnd.is_null() {
             return 1;
         }
         let dark: i32 = 1;
         DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as _, 4); // dark title bar
         let ui = Ui::new(live, sim, GetDpiForWindow(hwnd) as f32 / 96.0);
-        let max = place(hwnd, &ui);
         UI.with(|u| *u.borrow_mut() = Some(ui));
+        place(hwnd);
         set_window(hwnd);
-        ShowWindow(hwnd, if max { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
+        ShowWindow(hwnd, SW_SHOWNORMAL);
         wake(); // anything that finished before the window existed
         frames(hwnd);
     }
@@ -133,24 +135,43 @@ unsafe fn frames(hwnd: HWND) {
     }
 }
 
-/// Put the window back where it was last time, if that's still on a screen. True if maximised.
-unsafe fn place(hwnd: HWND, ui: &Ui) -> bool {
-    let w = &ui.prefs["window"];
-    let n = |i: usize| w[i].as_i64().map(|v| v as i32);
-    if let (Some(left), Some(top), Some(right), Some(bottom)) = (n(0), n(1), n(2), n(3)) {
-        let r = RECT { left, top, right, bottom };
+/// Put the window back where it was last time, if that's still on a screen.
+unsafe fn place(hwnd: HWND) {
+    let at = with(|u| {
+        let n = |i: usize| u.prefs["window"][i].as_i64().map(|v| v as i32);
+        n(0).zip(n(1))
+    });
+    let mut r: RECT = std::mem::zeroed();
+    GetWindowRect(hwnd, &mut r);
+    let (mut x, mut y) = (r.left, r.top);
+    if let Some((l, t)) = at.flatten() {
+        let r = RECT { left: l, top: t, right: l + screens::W, bottom: t + screens::H };
         if !MonitorFromRect(&r, MONITOR_DEFAULTTONULL).is_null() {
-            let mut p: WINDOWPLACEMENT = std::mem::zeroed();
-            p.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
-            p.showCmd = SW_HIDE as u32;
-            p.rcNormalPosition = r;
-            SetWindowPlacement(hwnd, &p);
-            return w[4] == true;
+            (x, y) = (l, t);
+            SetWindowPos(hwnd, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
-    let d = ui.dpi;
-    SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, (520.0 * d) as i32, (620.0 * d) as i32, SWP_NOMOVE | SWP_NOZORDER);
-    false
+    fit(hwnd, x, y, true);
+}
+
+/// Give the window its one size: scaled like everything else on that screen, or a little less if
+/// it wouldn't fit there. `inside` also keeps all of it on the screen.
+unsafe fn fit(hwnd: HWND, x: i32, y: i32, inside: bool) {
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let mut f: RECT = std::mem::zeroed();
+    AdjustWindowRectExForDpi(&mut f, STYLE, 0, 0, dpi);
+    let (fw, fh) = (f.right - f.left, f.bottom - f.top);
+    let at = RECT { left: x, top: y, right: x + screens::W, bottom: y + screens::H };
+    let mut m: MONITORINFO = std::mem::zeroed();
+    m.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    GetMonitorInfoW(MonitorFromRect(&at, MONITOR_DEFAULTTONEAREST), &mut m);
+    let s = m.rcWork;
+    let most = ((s.right - s.left - fw) as f32 / screens::W as f32).min((s.bottom - s.top - fh) as f32 / screens::H as f32);
+    let scale = (dpi as f32 / 96.0).min(most.max(0.5));
+    with(|u| u.u = scale);
+    let (w, h) = ((screens::W as f32 * scale).round() as i32 + fw, (screens::H as f32 * scale).round() as i32 + fh);
+    let (x, y) = if inside { (x.min(s.right - w).max(s.left), y.min(s.bottom - h).max(s.top)) } else { (x, y) };
+    SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 unsafe fn remember_place(hwnd: HWND) {
@@ -158,8 +179,7 @@ unsafe fn remember_place(hwnd: HWND) {
     p.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
     if GetWindowPlacement(hwnd, &mut p) != 0 {
         let r = p.rcNormalPosition;
-        let max = IsZoomed(hwnd) != 0;
-        with(|u| u.set_pref("window", json!([r.left, r.top, r.right, r.bottom, max])));
+        with(|u| u.set_pref("window", json!([r.left, r.top])));
     }
 }
 
@@ -192,7 +212,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let next = next.flatten();
             MOVING.set(next == Some(0.0));
             match next {
-                // `frames` draws the next one; the timer steps in while Windows holds the loop (resizing)
+                // `frames` draws the next one; the timer steps in while Windows holds the loop (moving the window)
                 Some(0.0) => drop(SetTimer(hwnd, TIMER, 30, None)),
                 Some(s) => drop(SetTimer(hwnd, TIMER, (s * 1000.0) as u32 + 1, None)),
                 None => drop(KillTimer(hwnd, TIMER)),
@@ -242,7 +262,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_MOUSEWHEEL => {
             let up = (wp >> 16) as u16 as i16 > 0;
-            with(|u| u.wheel(up, down(VK_CONTROL)));
+            with(|u| u.wheel(up));
             changed(hwnd);
             0
         }
@@ -279,15 +299,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             changed(hwnd);
             0
         }
-        WM_GETMINMAXINFO => {
-            let m = &mut *(lp as *mut MINMAXINFO);
-            m.ptMinTrackSize = POINT { x: 260, y: 220 };
-            0
-        }
         WM_DPICHANGED => {
-            with(|u| u.set_scale((wp & 0xffff) as f32 / 96.0));
             let r = &*(lp as *const RECT);
-            SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            fit(hwnd, r.left, r.top, false);
             0
         }
         WM_CLOSE => {
