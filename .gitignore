@@ -6,3 +6,4 @@ valset-window.json
 build/
 .build-venv/
 *.spec
+target/
