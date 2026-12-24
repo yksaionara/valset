@@ -15,17 +15,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
-      - name: Tag must match VERSION in valset.py
+      - name: Tag must match the version in Cargo.toml
         shell: pwsh
         run: |
-          $v = (Select-String -Path valset.py -Pattern '^VERSION = "(.+?)"').Matches[0].Groups[1].Value
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+?)"').Matches[0].Groups[1].Value
           if ("v$v" -ne "${{ github.ref_name }}") {
-            throw "Tag ${{ github.ref_name }} doesn't match VERSION = `"$v`" in valset.py. Fix one and re-tag."
+            throw "Tag ${{ github.ref_name }} doesn't match version = `"$v`" in Cargo.toml. Fix one and re-tag."
           }
+
+      - name: Tests
+        shell: pwsh
+        run: cargo test --locked
 
       - name: Inno Setup
         shell: pwsh
@@ -38,10 +38,6 @@ jobs:
         shell: pwsh
         run: ./build.ps1
 
-      - name: Source zip
-        shell: pwsh
-        run: Compress-Archive -Path *.py, valset.bat, README.md -DestinationPath "dist/valset-${{ github.ref_name }}-source.zip"
-
       - name: Publish release
         shell: pwsh
         env:
@@ -50,4 +46,4 @@ jobs:
           $tag = "${{ github.ref_name }}"
           $opts = @("--title", "valset $tag", "--generate-notes")
           if ($tag -match "-") { $opts += "--prerelease" }   # v0.2.0-beta -> pre-release
-          gh release create $tag dist/valset-setup.exe dist/valset.exe "dist/valset-$tag-source.zip" @opts
+          gh release create $tag dist/valset-setup.exe dist/valset.exe @opts

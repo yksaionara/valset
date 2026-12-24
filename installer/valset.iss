@@ -1,4 +1,4 @@
-; valset setup (Inno Setup 6). Built by build.ps1, which passes /DAppVersion=<VERSION from valset.py>.
+; valset setup (Inno Setup 6). Built by build.ps1, which passes /DAppVersion=<version from Cargo.toml>.
 ; Installs for the current user only (no admin prompt) into %LOCALAPPDATA%\Programs\valset,
 ; a folder valset can write to, so saves sit next to the exe and the built-in updater can swap it.
 

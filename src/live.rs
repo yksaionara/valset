@@ -1,0 +1,503 @@
+//! Watches for a match on a background thread and keeps the board, your session and the dodge
+//! hotkey going. The window only redraws when something here changes, so idling costs nothing.
+//!
+//! In the menus only the Riot Client on this PC is asked, no internet. In a match, names and
+//! loadouts are fetched once, ranks load first, then the slower K/D and HS% stats.
+use crate::people;
+use crate::riot::*;
+use crate::tables::tables;
+use crate::tracker::{self, *};
+use crate::util::*;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+pub const ARM_SECONDS: f64 = 3.0; // the second hotkey press must come within this
+const SESSION_TRIES: u32 = 15; // Riot can take a few minutes to list a finished match
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Info,
+    Ok,
+    Warn,
+    Error,
+    Avoid,
+}
+
+/// What the window reads.
+#[derive(Clone, Default)]
+pub struct View {
+    pub connected: Option<bool>, // None while still looking
+    pub message: String,
+    pub game_open: bool,
+    pub board: Option<Arc<Board>>,
+    pub session: Option<Arc<Tonight>>,
+    pub armed_until: f64,
+    pub events: Vec<(Kind, String)>,
+}
+
+#[derive(Default)]
+struct State {
+    api: Option<Arc<dyn Api>>,
+    api_made: f64,
+    // this match
+    cur: Option<Current>,
+    cache: HashMap<String, Prof>,
+    queued: HashSet<String>,
+    names: HashMap<String, String>,
+    loadouts: HashMap<String, Skins>,
+    loadout_phase: Option<Phase>,
+    loadout_at: f64,
+    parties: HashMap<String, String>,
+    parties_at: f64,
+    my_party: Option<HashMap<String, String>>,
+    // your session
+    due: Option<f64>,
+    wait: Option<String>,
+    tries: u32,
+    busy: bool,
+    announce: Option<String>,
+    seeded: bool,
+    // across matches
+    seen: HashMap<String, String>,
+    recorded: HashSet<String>,
+    alerted: HashSet<(String, String)>,
+}
+
+impl State {
+    fn new_match(&mut self) {
+        self.cur = None;
+        self.cache.clear();
+        self.queued.clear();
+        self.names.clear();
+        self.loadouts.clear();
+        self.parties.clear();
+        (self.loadout_phase, self.my_party) = (None, None);
+        (self.loadout_at, self.parties_at) = (0.0, 0.0);
+    }
+    fn mid(&self) -> &str {
+        self.cur.as_ref().map_or("", |c| &c.mid)
+    }
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// A few threads working through a queue, so loading ten players never floods Riot.
+fn pool(n: usize) -> Sender<Job> {
+    let (tx, rx) = channel::<Job>();
+    let rx = Arc::new(Mutex::new(rx));
+    for _ in 0..n {
+        let rx = rx.clone();
+        spawn(move || loop {
+            let job = lock(&rx).recv();
+            match job {
+                Ok(j) => drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(j))),
+                Err(_) => return,
+            }
+        });
+    }
+    tx
+}
+
+pub fn spawn(f: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(f);
+}
+
+pub struct Live {
+    pub back: Arc<dyn Backend>,
+    view: Mutex<View>,
+    st: Mutex<State>,
+    ranks: Mutex<Sender<Job>>,
+    stats: Mutex<Sender<Job>>,
+}
+
+impl Live {
+    pub fn start(back: Arc<dyn Backend>) -> Arc<Live> {
+        let l = Arc::new(Live {
+            back,
+            view: Mutex::new(View::default()),
+            st: Mutex::new(State { due: Some(0.0), ..Default::default() }),
+            ranks: Mutex::new(pool(4)),
+            stats: Mutex::new(pool(2)),
+        });
+        let me = l.clone();
+        spawn(move || {
+            warm_up();
+            loop {
+                let wait = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| me.tick())).unwrap_or(3.0);
+                std::thread::sleep(Duration::from_secs_f64(wait));
+            }
+        });
+        l
+    }
+
+    pub fn view(&self) -> View {
+        lock(&self.view).clone()
+    }
+    pub fn take_events(&self) -> Vec<(Kind, String)> {
+        std::mem::take(&mut lock(&self.view).events)
+    }
+    pub fn event(&self, k: Kind, t: impl Into<String>) {
+        lock(&self.view).events.push((k, t.into()));
+        wake();
+    }
+
+    fn api(&self, max_age: f64) -> R<Arc<dyn Api>> {
+        {
+            let st = lock(&self.st);
+            // tokens last about an hour; a fresh session every few minutes keeps them valid
+            if let Some(a) = st.api.as_ref().filter(|_| now() - st.api_made < max_age) {
+                return Ok(a.clone());
+            }
+        }
+        let a = self.back.connect()?;
+        let mut st = lock(&self.st);
+        if st.api.as_ref().is_none_or(|old| old.session().puuid != a.session().puuid) {
+            if st.api.is_some() {
+                // another account: its own session and recap
+                (st.due, st.wait, st.announce, st.tries, st.seeded) = (Some(0.0), None, None, 0, false);
+                lock(&self.view).session = None;
+            }
+            st.new_match();
+        }
+        st.api = Some(a.clone());
+        st.api_made = now();
+        Ok(a)
+    }
+
+    fn set_status(&self, connected: bool, message: &str, game_open: bool) {
+        let mut v = lock(&self.view);
+        if v.connected != Some(connected) || v.message != message || v.game_open != game_open {
+            (v.connected, v.message, v.game_open) = (Some(connected), message.into(), game_open);
+            wake();
+        }
+    }
+
+    fn set_board(&self, b: Option<Board>) {
+        let old = {
+            let mut v = lock(&self.view);
+            if v.board.as_deref() == b.as_ref() {
+                return;
+            }
+            std::mem::replace(&mut v.board, b.clone().map(Arc::new))
+        };
+        wake();
+        if let (Some(o), None) = (old, b) {
+            if o.phase == Phase::Game {
+                let mut st = lock(&self.st);
+                (st.wait, st.announce, st.tries) = (Some(o.mid.clone()), Some(o.mid.clone()), 0);
+                st.due = Some(now() + 8.0);
+            }
+        }
+    }
+
+    fn lost(&self, e: Err, game: bool) -> f64 {
+        lock(&self.st).api = None;
+        self.set_status(false, &e.msg, game);
+        3.0
+    }
+
+    /// One look at what's going on. Returns how many seconds to wait before the next.
+    fn tick(self: &Arc<Self>) -> f64 {
+        let game = self.back.game_running();
+        // game closed: only re-check who's signed in once a minute
+        let api = match self.api(if game { 300.0 } else { 60.0 }) {
+            Ok(a) => a,
+            Err(e) => {
+                self.set_board(None);
+                return self.lost(e, game);
+            }
+        };
+        self.set_status(true, "", game);
+        self.session_tick(&api);
+        if !game {
+            self.set_board(None);
+            return 3.0;
+        }
+        if self.back.loop_state(&api.session().puuid).as_deref() == Some("MENUS") {
+            self.set_board(None);
+            return 1.0;
+        }
+        match self.match_tick(&api) {
+            Ok(w) => w,
+            Err(e) => self.lost(e, game),
+        }
+    }
+
+    fn match_tick(self: &Arc<Self>, api: &Arc<dyn Api>) -> R<f64> {
+        let Some(cur) = api.current()? else {
+            self.set_board(None);
+            return Ok(1.0);
+        };
+        let t = tables();
+        let ids: Vec<String> = cur.players.iter().map(|p| p.puuid.clone()).collect();
+        let (fresh, missing, want_loadouts, want_mine, want_parties);
+        {
+            let mut st = lock(&self.st);
+            if st.mid() != cur.mid {
+                st.new_match();
+                if cur.phase == Phase::Select {
+                    self.event(Kind::Warn, format!("Match found: {}", t.map_name(&cur.map_id)));
+                }
+            }
+            st.cur = Some(cur.clone());
+            fresh = ids.iter().filter(|i| st.queued.insert((*i).clone())).cloned().collect::<Vec<_>>();
+            missing = ids.iter().filter(|i| !st.names.contains_key(*i)).cloned().collect::<Vec<_>>();
+            // Riot can hand back empty loadouts early on, so ask again until everyone's are in
+            let have = ids.iter().filter(|i| st.loadouts.get(*i).is_some_and(|s| !s.is_empty())).count();
+            want_loadouts = st.loadout_phase != Some(cur.phase) || have < ids.len() && now() - st.loadout_at > 10.0;
+            want_mine = st.my_party.is_none();
+            want_parties = now() - st.parties_at > 10.0;
+        }
+        for id in &fresh {
+            let (me, api, id, mid) = (self.clone(), api.clone(), id.clone(), cur.mid.clone());
+            let _ = lock(&self.ranks).send(Box::new(move || {
+                let m = api.mmr(&id).unwrap_or(None);
+                me.learned(&mid, &id, |p| p.mmr = Some(m));
+            }));
+        }
+        for id in fresh {
+            let (me, api, mid) = (self.clone(), api.clone(), cur.mid.clone());
+            let _ = lock(&self.stats).send(Box::new(move || {
+                if lock(&me.st).mid() != mid {
+                    return;
+                }
+                let s = recent_stats(&*api, &id, &tables()).unwrap_or_default();
+                me.learned(&mid, &id, |p| p.stats = Some(s));
+            }));
+        }
+        if !missing.is_empty() {
+            let got = api.names(&missing)?;
+            lock(&self.st).names.extend(got);
+        }
+        if want_loadouts {
+            let got = api.loadouts(&cur).unwrap_or_default();
+            let mut st = lock(&self.st);
+            let full = |m: &HashMap<String, Skins>| m.values().filter(|s| !s.is_empty()).count();
+            if st.loadout_phase != Some(cur.phase) || full(&got) >= full(&st.loadouts) {
+                st.loadouts = got;
+            }
+            (st.loadout_phase, st.loadout_at) = (Some(cur.phase), now());
+        }
+        if want_mine {
+            let p = api.my_party().unwrap_or_default();
+            lock(&self.st).my_party = Some(p);
+        }
+        if want_parties {
+            let mut p = self.back.party_ids();
+            let mut st = lock(&self.st);
+            p.extend(st.my_party.clone().unwrap_or_default()); // yours is exact, even for non-friends
+            (st.parties, st.parties_at) = (p, now());
+        }
+        self.rebuild();
+        // agent select changes by the second; in game the board is fixed once everyone's loaded,
+        // so just check now and then for the match ending
+        let st = lock(&self.st);
+        let loading = ids.iter().any(|i| st.cache.get(i).is_none_or(|p| p.stats.is_none() || p.mmr.is_none()));
+        Ok(if cur.phase == Phase::Select || loading { 1.5 } else { 6.0 })
+    }
+
+    fn learned(&self, mid: &str, id: &str, f: impl FnOnce(&mut Prof)) {
+        {
+            let mut st = lock(&self.st);
+            if st.mid() != mid {
+                return;
+            }
+            f(st.cache.entry(id.into()).or_default());
+        }
+        self.rebuild();
+    }
+
+    /// Redraw with what's known now. Also called when you change a note or tag.
+    pub fn rebuild(&self) {
+        let t = tables();
+        let mut st = lock(&self.st);
+        let (Some(cur), Some(api)) = (&st.cur, &st.api) else { return };
+        let me = api.session().puuid.clone();
+        let snap = Snap { me: &me, cur, names: &st.names, parties: &st.parties, loadouts: &st.loadouts, cache: &st.cache };
+        let b = tracker::board(&snap, &t, |id| people::summary(id, &cur.mid));
+        self.after_board(&mut st, &b);
+        drop(st);
+        self.set_board(Some(b));
+    }
+
+    /// Remember who's in this match, and warn once about players you tagged avoid.
+    fn after_board(&self, st: &mut State, b: &Board) {
+        for (side, p) in b.teams.iter().flat_map(|s| s.players.iter().map(move |p| (s, p))) {
+            if !p.hidden && !p.me && p.name != "Unknown" {
+                st.seen.insert(p.puuid.clone(), p.name.clone());
+            }
+            if p.memo.tag == "avoid" && st.alerted.insert((b.mid.clone(), p.puuid.clone())) {
+                let side = if side.mine { "your team" } else { "enemy team" };
+                let note = if p.memo.note.is_empty() { String::new() } else { format!(": {}", p.memo.note) };
+                self.event(Kind::Avoid, format!("{} ({side}){note}", short_name(&p.name)));
+            }
+        }
+        let n = b.teams.iter().map(|s| s.players.len()).sum::<usize>();
+        let picked = b.teams.iter().all(|s| s.players.iter().all(|p| p.agent.is_some()));
+        if b.phase == Phase::Game && n >= 2 && picked && st.recorded.insert(b.mid.clone()) {
+            let rows = b.teams.iter().flat_map(|s| s.players.iter().filter(|p| !p.me).map(|p| people::Seen {
+                puuid: p.puuid.clone(),
+                same: s.mine,
+                agent: p.agent.clone(),
+                map: Some(b.map.clone()),
+                name: (!p.hidden && p.name != "Unknown").then(|| p.name.clone()),
+                won: None,
+            }));
+            people::record(&b.mid, now_ms(), rows.collect());
+        }
+    }
+
+    // ---- your session
+
+    pub fn refresh_session(&self) {
+        let mut st = lock(&self.st);
+        (st.due, st.tries) = (Some(0.0), 0);
+    }
+
+    fn session_tick(self: &Arc<Self>, api: &Arc<dyn Api>) {
+        {
+            let mut st = lock(&self.st);
+            if st.busy || st.due.is_none_or(|d| d > now()) {
+                return;
+            }
+            (st.busy, st.due) = (true, None);
+        }
+        let (me, api) = (self.clone(), api.clone());
+        spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| me.load_session(&api)));
+            let mut st = lock(&me.st);
+            st.busy = false;
+            if !matches!(r, Ok(Ok(()))) {
+                st.due = Some(now() + 60.0);
+            }
+        });
+    }
+
+    fn load_session(&self, api: &Arc<dyn Api>) -> R<()> {
+        let t = tables();
+        let me = api.session().puuid.clone();
+        let (first, seen) = {
+            let mut st = lock(&self.st);
+            (!std::mem::replace(&mut st.seeded, true), st.seen.clone())
+        };
+        if first {
+            // everyone you met in matches already on disk
+            let files = std::fs::read_dir(match_cache()).into_iter().flatten().flatten();
+            let ids = files.filter_map(|f| f.path().file_stem().map(|s| s.to_string_lossy().to_string()));
+            people::seed(&me, ids.filter_map(|m| cached_match(&m).map(|d| (m, Box::new(d)))), &t);
+        }
+        let s = tracker::session(&**api, &seen, &t)?;
+        let tonight = s.games.iter().filter_map(|g| Some((g.mid.clone(), api.details(&g.mid).ok()??)));
+        people::seed(&me, tonight, &t);
+        let mut st = lock(&self.st);
+        if st.api.as_ref().is_some_and(|a| a.session().puuid != me) {
+            return Ok(()); // switched accounts meanwhile
+        }
+        if st.wait.is_some() && s.newest != st.wait && st.tries < SESSION_TRIES {
+            st.tries += 1;
+            st.due = Some(now() + 20.0);
+        } else {
+            st.wait = None;
+        }
+        let done = s.last.as_ref().filter(|l| st.announce.as_ref() == Some(&l.game.mid)).cloned();
+        if done.is_some() {
+            st.announce = None;
+        }
+        drop(st);
+        lock(&self.view).session = Some(Arc::new(s));
+        wake();
+        if let Some(g) = done.map(|l| l.game) {
+            let rr = g.rr.map(|r| format!("  {r:+} RR")).unwrap_or_default();
+            let word = if !g.counts() { "Done" } else if g.won { "Won" } else { "Lost" };
+            self.event(if g.won { Kind::Ok } else { Kind::Info }, format!("{word} {}{rr}", g.score));
+        }
+        Ok(())
+    }
+
+    // ---- dodge
+
+    pub fn dodge(&self) {
+        match self.api(300.0).and_then(|a| a.dodge()) {
+            Ok(()) => {
+                beep(0);
+                self.event(Kind::Ok, "Dodged");
+            }
+            Err(e) => self.event(Kind::Error, e.msg),
+        }
+        lock(&self.view).armed_until = 0.0;
+        wake();
+    }
+
+    /// First press arms it and beeps, a second one within 3 seconds dodges.
+    pub fn hotkey_pressed(&self) {
+        let armed = lock(&self.view).armed_until > now();
+        if !self.api(300.0).is_ok_and(|a| a.in_agent_select()) {
+            lock(&self.view).armed_until = 0.0;
+            return self.event(Kind::Info, "The dodge hotkey only works in agent select");
+        }
+        if armed {
+            return self.dodge();
+        }
+        lock(&self.view).armed_until = now() + ARM_SECONDS;
+        beep(0x30);
+        wake();
+    }
+}
+
+/// "Kiwi#duo" -> "Kiwi"
+pub fn short_name(n: &str) -> &str {
+    n.rsplit_once('#').map_or(n, |x| x.0)
+}
+
+// ---- system-wide hotkey (works while the game has focus)
+
+#[derive(Default)]
+pub struct Hotkey {
+    thread: Arc<AtomicU32>,
+    pub failed: Arc<AtomicBool>,
+}
+
+impl Hotkey {
+    pub fn stop(&self) {
+        let id = self.thread.swap(0, Ordering::SeqCst);
+        if id != 0 {
+            unsafe { PostThreadMessageW(id, WM_QUIT, 0, 0) };
+        }
+        self.failed.store(false, Ordering::SeqCst);
+    }
+
+    pub fn start(&self, mods: u32, vk: u32, live: Arc<Live>) {
+        self.stop();
+        let (thread, failed) = (self.thread.clone(), self.failed.clone());
+        let (tx, rx) = channel();
+        spawn(move || unsafe {
+            let id = GetCurrentThreadId();
+            // the previous hotkey's thread may still be letting go of the same keys
+            let ok = (0..10).any(|_| {
+                let r = RegisterHotKey(std::ptr::null_mut(), 1, mods | MOD_NOREPEAT, vk) != 0;
+                if !r {
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                r
+            });
+            failed.store(!ok, Ordering::SeqCst);
+            thread.store(if ok { id } else { 0 }, Ordering::SeqCst);
+            let _ = tx.send(());
+            let mut m: MSG = std::mem::zeroed();
+            while ok && GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 {
+                if m.message == WM_HOTKEY {
+                    let l = live.clone();
+                    spawn(move || l.hotkey_pressed());
+                }
+            }
+            UnregisterHotKey(std::ptr::null_mut(), 1);
+        });
+        let _ = rx.recv_timeout(Duration::from_secs(1));
+    }
+}

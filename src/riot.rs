@@ -1,0 +1,594 @@
+//! Talking to Riot: the login the Riot Client already holds, and the match, rank and history
+//! endpoints the game client itself uses.
+use crate::tables::tables;
+use crate::util::*;
+use base64::{engine::general_purpose as b64, Engine};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+/// base64 of {"platformType":"PC","platformOS":"Windows",...} exactly as the game sends it
+const PLATFORM: &str = "ew0KCSJwbGF0Zm9ybVR5cGUiOiAiUEMiLA0KCSJwbGF0Zm9ybU9TIjogIldpbmRvd3MiLA0KCSJwbGF0Zm9ybU9TVmVyc2lvbiI6ICIxMC4wLjE5MDQyLjEuMjU2LjY0Yml0IiwNCgkicGxhdGZvcm1DaGlwc2V0IjogIlVua25vd24iDQp9";
+pub const SKIN_SOCKET: &str = "bcef87d6-209b-46c6-8b19-fbe40bd95abc";
+pub const SHOWN_WEAPONS: [(&str, &str); 2] =
+    [("Vandal", "9c82e19d-4575-0200-1a81-3eacf00cf872"), ("Phantom", "ee8e8d15-496b-07ac-e5f6-8fae5d4c7b1a")];
+pub const MATCH_FORMAT: i64 = 2; // bump when Match keeps something new, so old cache files get refetched
+
+#[derive(Clone, Debug, Default)]
+pub struct Session {
+    pub puuid: String,
+    pub name: Option<String>,
+    pub tag: Option<String>,
+    pub region: Option<String>,
+    pub token: String,
+    pub entitlements: String,
+    pub pp_host: String,
+}
+
+impl Session {
+    pub fn display(&self) -> String {
+        match &self.name {
+            Some(n) => format!("{n}#{}", self.tag.as_deref().unwrap_or("")),
+            None => self.puuid.chars().take(8).collect(),
+        }
+    }
+    pub fn headers(&self) -> Headers {
+        vec![
+            ("Authorization".into(), format!("Bearer {}", self.token)),
+            ("X-Riot-Entitlements-JWT".into(), self.entitlements.clone()),
+            ("X-Riot-ClientPlatform".into(), PLATFORM.into()),
+            ("X-Riot-ClientVersion".into(), client_version()),
+        ]
+    }
+}
+
+// ---- the Riot Client on this PC
+
+fn local_client() -> R<(String, Headers)> {
+    let path = local_appdata().join("Riot Games/Riot Client/Config/lockfile");
+    if !path.exists() {
+        return err("Riot Client isn't running. Open it and log in.");
+    }
+    let raw = std::fs::read_to_string(&path)?;
+    let p: Vec<&str> = raw.trim().split(':').collect(); // name:pid:port:password:protocol
+    if p.len() < 5 {
+        return err("The Riot Client is still starting.");
+    }
+    let auth = b64::STANDARD.encode(format!("riot:{}", p[p.len() - 2]));
+    Ok((format!("https://127.0.0.1:{}", p[p.len() - 3]), vec![("Authorization".into(), format!("Basic {auth}"))]))
+}
+
+fn text(v: &Value, k: &str) -> Option<String> {
+    v[k].as_str().filter(|s| !s.is_empty()).map(String::from)
+}
+
+pub fn get_session() -> R<Session> {
+    let (base, auth) = local_client()?;
+    let local = |p: &str| http("GET", &format!("{base}{p}"), &auth, None);
+    let none = "Riot Client is open but no account is logged in.";
+    let ent = match local("/entitlements/v1/token") {
+        Ok(v) => v,
+        Err(e) if e.status == 0 => return err("Riot Client isn't responding (still starting, or it closed)."),
+        Err(_) if game_running() => {
+            return err("The Riot Client lost its sign-in. Open its window and sign in again, or restart it.")
+        }
+        Err(_) => return err(none),
+    };
+    let (Some(puuid), Some(token)) = (text(&ent, "subject"), text(&ent, "accessToken")) else { return err(none) };
+    let (mut name, mut tag) = (None, None);
+    for p in ["/player-account/aliases/v1/active", "/chat/v1/session"] {
+        if let Ok(d) = local(p) {
+            name = text(&d, "game_name");
+            tag = text(&d, "tag_line").or_else(|| text(&d, "game_tag"));
+            if name.is_some() {
+                break;
+            }
+        }
+    }
+    // The VALORANT config folder name ends in the game region (e.g. "-eu"); the Riot Client's
+    // own region is the account's home and can differ.
+    let mut region = account_config_dirs(&puuid).first().and_then(|d| {
+        d.file_name()?.to_string_lossy().rsplit_once('-').map(|x| x.1.to_string())
+    });
+    if region.is_none() {
+        region = local("/riotclient/region-locale").ok().and_then(|v| text(&v, "region"));
+    }
+    let pp_host = pp_host(&token, region.as_deref());
+    Ok(Session { puuid, name, tag, region, token, entitlements: text(&ent, "token").unwrap_or_default(), pp_host })
+}
+
+/// Riot's affinity service says which settings cluster the account lives on.
+fn pp_host(token: &str, region: Option<&str>) -> String {
+    let affinity = || -> Option<String> {
+        let h = [("Authorization".to_string(), format!("Bearer {token}"))];
+        let raw = http_bytes("GET", "https://riot-geo.pas.si.riotgames.com/pas/v1/product/valorant", &h, None).ok()?;
+        let jwt = String::from_utf8(raw).ok()?;
+        let body = b64::URL_SAFE_NO_PAD.decode(jwt.trim().split('.').nth(1)?.trim_end_matches('=')).ok()?;
+        text(&serde_json::from_slice(&body).ok()?, "affinity")
+    };
+    let code = affinity().or(region.map(String::from)).unwrap_or_else(|| "na".into()).to_lowercase();
+    let prefix = match code.as_str() {
+        "eu" | "eu1" | "euc1" | "tr" | "tr1" => "euc1",
+        "na" | "na1" | "us" | "usw2" | "latam" | "br" => "usw2",
+        "ap" | "ap1" | "apse1" | "sea" | "kr" | "kr1" => "apse1",
+        other => other,
+    };
+    format!("{prefix}.pp.sgp.pvp.net")
+}
+
+pub fn account_config_dirs(puuid: &str) -> Vec<PathBuf> {
+    let root = local_appdata().join("VALORANT/Saved/Config");
+    let mut v: Vec<PathBuf> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|d| d.path().is_dir() && d.file_name().to_string_lossy().to_lowercase().starts_with(&puuid.to_lowercase()))
+        .map(|d| d.path())
+        .collect();
+    v.sort();
+    v
+}
+
+/// The newest client version in the game's log; a stale one makes Riot answer 404.
+pub fn client_version() -> String {
+    static CUR: Mutex<Option<String>> = Mutex::new(None);
+    let mut cur = lock(&CUR);
+    if cur.is_none() {
+        let raw = std::fs::read(local_appdata().join("VALORANT/Saved/Logs/ShooterGame.log")).unwrap_or_default();
+        *cur = find_version(&String::from_utf8_lossy(&raw));
+    }
+    cur.clone().unwrap_or_else(|| "unknown".into())
+}
+
+fn find_version(log: &str) -> Option<String> {
+    let at = log.rmatch_indices("CI server version: ").map(|(i, m)| &log[i + m.len()..]);
+    at.map(|s| s.split(|c: char| c.is_whitespace()).next().unwrap_or("").to_string())
+        .find(|v| v.starts_with("release-") && v.contains("-shipping-"))
+}
+
+fn presences() -> Vec<(String, Value)> {
+    let Ok((base, auth)) = local_client() else { return vec![] };
+    let Ok(v) = http("GET", &format!("{base}/chat/v4/presences"), &auth, None) else { return vec![] };
+    let mut out = vec![];
+    for p in v["presences"].as_array().into_iter().flatten() {
+        if p["product"] != "valorant" {
+            continue;
+        }
+        let private = p["private"].as_str().and_then(|s| b64::STANDARD.decode(s).ok());
+        if let (Some(id), Some(body)) = (p["puuid"].as_str(), private.and_then(|b| serde_json::from_slice(&b).ok())) {
+            out.push((id.to_string(), body));
+        }
+    }
+    out
+}
+
+// ---- finished matches
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct Match {
+    pub v: i64,
+    #[serde(rename = "matchInfo")]
+    pub info: MatchInfo,
+    pub players: Vec<MatchPlayer>,
+    pub teams: Vec<Team>,
+    pub shots: HashMap<String, [i64; 3]>, // head, body, legs
+}
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MatchInfo {
+    pub map_id: Option<String>,
+    #[serde(rename = "queueID")]
+    pub queue: Option<String>,
+    pub game_start_millis: Option<i64>,
+}
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MatchPlayer {
+    pub subject: String,
+    pub team_id: Option<String>,
+    pub character_id: Option<String>,
+    pub party_id: Option<String>,
+    pub stats: Option<Stats>,
+}
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Stats {
+    pub kills: i64,
+    pub deaths: i64,
+    pub assists: i64,
+    pub score: i64,
+    pub rounds_played: i64,
+}
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Team {
+    pub team_id: String,
+    pub won: Option<bool>,
+    pub rounds_won: Option<i64>,
+}
+
+// Only the fields valset reads: Riot's full reply is 1-2 MB, and the rest is skipped while parsing.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMatch {
+    match_info: Option<MatchInfo>,
+    players: Option<Vec<MatchPlayer>>,
+    teams: Option<Vec<Team>>,
+    round_results: Option<Vec<RawRound>>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawRound {
+    player_stats: Option<Vec<RawRoundStats>>,
+}
+#[derive(Deserialize)]
+struct RawRoundStats {
+    subject: String,
+    damage: Option<Vec<RawDamage>>,
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawDamage {
+    headshots: i64,
+    bodyshots: i64,
+    legshots: i64,
+}
+
+fn compact(raw: RawMatch) -> Match {
+    let mut shots: HashMap<String, [i64; 3]> = HashMap::new();
+    for ps in raw.round_results.into_iter().flatten().flat_map(|r| r.player_stats.unwrap_or_default()) {
+        let s = shots.entry(ps.subject).or_default();
+        for d in ps.damage.into_iter().flatten() {
+            s[0] += d.headshots;
+            s[1] += d.bodyshots;
+            s[2] += d.legshots;
+        }
+    }
+    Match {
+        v: MATCH_FORMAT,
+        info: raw.match_info.unwrap_or_default(),
+        players: raw.players.unwrap_or_default(),
+        teams: raw.teams.unwrap_or_default(),
+        shots,
+    }
+}
+
+pub fn match_cache() -> PathBuf {
+    if is_demo() { app_dir().join("matches") } else { cache_dir().join("matches") }
+}
+
+pub fn cached_match(mid: &str) -> Option<Match> {
+    let d: Match = serde_json::from_slice(&std::fs::read(match_cache().join(format!("{mid}.json"))).ok()?).ok()?;
+    (d.v == MATCH_FORMAT).then_some(d)
+}
+
+/// Drop cached matches nobody's recent history will point at any more.
+pub fn prune_match_cache() {
+    let limit = Duration::from_secs(21 * 86400);
+    for f in std::fs::read_dir(match_cache()).into_iter().flatten().flatten() {
+        let old = f.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > limit);
+        if old && f.path().extension().is_some_and(|e| e == "json") {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+}
+
+// ---- the API, real or simulated
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Phase {
+    Select,
+    Game,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Row {
+    pub puuid: String,
+    pub team: String,
+    pub agent: String,
+    pub incognito: bool,
+    pub level: Option<i64>,
+}
+#[derive(Clone)]
+pub struct Current {
+    pub phase: Phase,
+    pub mid: String,
+    pub map_id: String,
+    pub queue: String,
+    pub players: Vec<Row>,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Mmr {
+    pub tier: i64,
+    pub rr: i64,
+    pub peak: i64,
+    pub wins: i64,
+    pub games: i64,
+}
+#[derive(Clone, Debug)]
+pub struct Hist {
+    pub mid: String,
+    pub start: i64,
+}
+/// weapon id -> skin id
+pub type Skins = HashMap<String, String>;
+
+pub trait Api: Send + Sync {
+    fn session(&self) -> &Session;
+    fn current(&self) -> R<Option<Current>>;
+    fn my_party(&self) -> R<HashMap<String, String>>;
+    fn in_agent_select(&self) -> bool;
+    fn dodge(&self) -> R<()>;
+    fn loadouts(&self, cur: &Current) -> R<HashMap<String, Skins>>;
+    fn names(&self, ids: &[String]) -> R<HashMap<String, String>>;
+    fn mmr(&self, id: &str) -> R<Option<Mmr>>;
+    fn history(&self, id: &str, n: usize, comp: bool) -> R<Vec<Hist>>;
+    fn rr_updates(&self) -> R<HashMap<String, i64>>;
+    fn details(&self, mid: &str) -> R<Option<Arc<Match>>>;
+}
+
+pub trait Backend: Send + Sync {
+    fn connect(&self) -> R<Arc<dyn Api>>;
+    fn game_running(&self) -> bool;
+    /// "MENUS", "PREGAME" or "INGAME" from the Riot Client on this PC, without using the internet
+    fn loop_state(&self, puuid: &str) -> Option<String>;
+    /// puuid -> party id for friends
+    fn party_ids(&self) -> HashMap<String, String>;
+}
+
+pub struct RealBackend;
+impl Backend for RealBackend {
+    fn connect(&self) -> R<Arc<dyn Api>> {
+        Ok(Arc::new(RealApi::new(get_session()?)))
+    }
+    fn game_running(&self) -> bool {
+        game_running()
+    }
+    fn loop_state(&self, puuid: &str) -> Option<String> {
+        let (_, p) = presences().into_iter().find(|(id, _)| id == puuid)?;
+        text(&p, "sessionLoopState").or_else(|| text(&p["matchPresenceData"], "sessionLoopState"))
+    }
+    fn party_ids(&self) -> HashMap<String, String> {
+        let id = |p: &Value| text(p, "partyId").or_else(|| text(&p["partyPresenceData"], "partyId"));
+        presences().into_iter().filter_map(|(k, p)| Some((k, id(&p)?))).collect()
+    }
+}
+
+pub struct RealApi {
+    s: Session,
+    h: Headers,
+    glz: String,
+    pd: String,
+    shared: String,
+    act: OnceLock<String>,
+    details: Mutex<Vec<(String, Arc<Match>)>>,
+}
+
+impl RealApi {
+    pub fn new(s: Session) -> Self {
+        let region = s.region.clone().unwrap_or_else(|| "na".into()).to_lowercase();
+        let shard = if region == "latam" || region == "br" { "na".to_string() } else { region.clone() };
+        RealApi {
+            h: s.headers(),
+            glz: format!("https://glz-{region}-1.{shard}.a.pvp.net"),
+            pd: format!("https://pd.{shard}.a.pvp.net"),
+            shared: format!("https://shared.{shard}.a.pvp.net"),
+            act: OnceLock::new(),
+            details: Mutex::new(vec![]),
+            s,
+        }
+    }
+
+    /// None on 404 and on network trouble; an error when the login is refused. Riot
+    /// rate-limits bursts (HTTP 429), so those are retried with a growing pause.
+    fn bytes(&self, method: &str, url: &str, body: Option<&Value>) -> R<Option<Vec<u8>>> {
+        for pause in [2, 4, 6, 0] {
+            match http_bytes(method, url, &self.h, body) {
+                Ok(v) => return Ok(Some(v)),
+                Err(e) if e.status == 429 && pause > 0 => std::thread::sleep(Duration::from_secs(pause)),
+                Err(e) if matches!(e.status, 400 | 401 | 403) => {
+                    return err(format!("Riot refused the request (HTTP {}). Restart the Riot Client.", e.status))
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+    fn get(&self, url: String) -> R<Value> {
+        Ok(self.bytes("GET", &url, None)?.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null))
+    }
+    fn pregame_id(&self) -> R<Option<String>> {
+        Ok(text(&self.get(format!("{}/pregame/v1/players/{}", self.glz, self.s.puuid))?, "MatchID"))
+    }
+    fn active_act(&self) -> R<String> {
+        if let Some(a) = self.act.get() {
+            return Ok(a.clone());
+        }
+        let c = self.get(format!("{}/content-service/v3/content", self.shared))?;
+        let act = c["Seasons"].as_array().into_iter().flatten().find(|x| x["IsActive"] == true && x["Type"] == "act");
+        match act.and_then(|x| text(x, "ID")) {
+            Some(id) => Ok(self.act.get_or_init(|| id).clone()),
+            None => Ok(String::new()), // not remembered, so the next player asks again
+        }
+    }
+}
+
+fn rows(list: &Value, team: Option<&str>) -> Vec<Row> {
+    let one = |p: &Value| {
+        let id = &p["PlayerIdentity"];
+        Row {
+            puuid: text(p, "Subject").unwrap_or_default(),
+            team: team.map(String::from).or_else(|| text(p, "TeamID")).unwrap_or_else(|| "?".into()),
+            agent: text(p, "CharacterID").unwrap_or_default().to_lowercase(),
+            incognito: id["Incognito"] == true,
+            level: if id["HideAccountLevel"] == true { None } else { id["AccountLevel"].as_i64() },
+        }
+    };
+    list.as_array().into_iter().flatten().map(one).collect()
+}
+
+impl Api for RealApi {
+    fn session(&self) -> &Session {
+        &self.s
+    }
+
+    fn current(&self) -> R<Option<Current>> {
+        let me = self.get(format!("{}/core-game/v1/players/{}", self.glz, self.s.puuid))?;
+        if let Some(mid) = text(&me, "MatchID") {
+            let m = self.get(format!("{}/core-game/v1/matches/{mid}", self.glz))?;
+            return Ok(Some(Current {
+                phase: Phase::Game,
+                map_id: text(&m, "MapID").unwrap_or_default(),
+                queue: text(&m["MatchmakingData"], "QueueID").unwrap_or_default(),
+                players: rows(&m["Players"], None),
+                mid,
+            }));
+        }
+        let Some(mid) = self.pregame_id()? else { return Ok(None) };
+        let m = self.get(format!("{}/pregame/v1/matches/{mid}", self.glz))?;
+        let ally = &m["AllyTeam"];
+        Ok(Some(Current {
+            phase: Phase::Select,
+            map_id: text(&m, "MapID").unwrap_or_default(),
+            queue: text(&m, "QueueID").unwrap_or_default(),
+            players: rows(&ally["Players"], Some(ally["TeamID"].as_str().unwrap_or("?"))),
+            mid,
+        }))
+    }
+
+    /// Everyone in your party, friends or not. It stays together through the match.
+    fn my_party(&self) -> R<HashMap<String, String>> {
+        let me = self.get(format!("{}/parties/v1/players/{}", self.glz, self.s.puuid))?;
+        let Some(pid) = text(&me, "CurrentPartyID") else { return Ok(HashMap::new()) };
+        let p = self.get(format!("{}/parties/v1/parties/{pid}", self.glz))?;
+        let m: HashMap<_, _> =
+            p["Members"].as_array().into_iter().flatten().filter_map(|m| Some((text(m, "Subject")?, pid.clone()))).collect();
+        Ok(if m.len() > 1 { m } else { HashMap::new() })
+    }
+
+    fn in_agent_select(&self) -> bool {
+        matches!(self.pregame_id(), Ok(Some(_)))
+    }
+
+    /// Leave agent select. Riot applies the normal dodge penalty.
+    fn dodge(&self) -> R<()> {
+        let Some(mid) = self.pregame_id()? else { return err("You can only dodge during agent select.") };
+        match http_bytes("POST", &format!("{}/pregame/v1/matches/{mid}/quit", self.glz), &self.h, None) {
+            Ok(_) => Ok(()),
+            Err(e) if e.status > 0 => err(format!("Riot didn't accept the dodge (HTTP {}).", e.status)),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn loadouts(&self, cur: &Current) -> R<HashMap<String, Skins>> {
+        let kind = if cur.phase == Phase::Game { "core-game" } else { "pregame" };
+        let v = self.get(format!("{}/{kind}/v1/matches/{}/loadouts", self.glz, cur.mid))?;
+        let mut out = HashMap::new();
+        // core-game entries name the player; pregame ones follow player order
+        for (i, e) in v["Loadouts"].as_array().into_iter().flatten().enumerate() {
+            let lo = if e["Loadout"].is_object() { &e["Loadout"] } else { e };
+            let Some(sub) = text(lo, "Subject").or_else(|| cur.players.get(i).map(|p| p.puuid.clone())) else { continue };
+            let skin = |id: &str| text(&lo["Items"][id]["Sockets"][SKIN_SOCKET]["Item"], "ID");
+            let s: Skins =
+                SHOWN_WEAPONS.iter().filter_map(|(_, id)| Some((id.to_string(), skin(id)?.to_lowercase()))).collect();
+            out.insert(sub, s);
+        }
+        Ok(out)
+    }
+
+    fn names(&self, ids: &[String]) -> R<HashMap<String, String>> {
+        let b = self.bytes("PUT", &format!("{}/name-service/v2/players", self.pd), Some(&json!(ids)))?;
+        let v: Value = b.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let one = |r: &Value| Some((text(r, "Subject")?, format!("{}#{}", text(r, "GameName")?, r["TagLine"].as_str()?)));
+        Ok(v.as_array().into_iter().flatten().filter_map(one).collect())
+    }
+
+    fn mmr(&self, id: &str) -> R<Option<Mmr>> {
+        let v = self.get(format!("{}/mmr/v1/players/{id}", self.pd))?;
+        if v.is_null() {
+            return Ok(None);
+        }
+        let seasons = &v["QueueSkills"]["competitive"]["SeasonalInfoBySeasonID"];
+        let mut peak = 0;
+        for s in seasons.as_object().into_iter().flat_map(|m| m.values()) {
+            peak = peak.max(s["CompetitiveTier"].as_i64().unwrap_or(0));
+            for t in s["WinsByTier"].as_object().into_iter().flat_map(|m| m.keys()) {
+                peak = peak.max(t.parse().unwrap_or(0));
+            }
+        }
+        let cur = &seasons[self.active_act()?.as_str()];
+        let n = |k: &str| cur[k].as_i64().unwrap_or(0);
+        Ok(Some(Mmr {
+            tier: n("CompetitiveTier"),
+            rr: n("RankedRating"),
+            peak,
+            wins: n("NumberOfWinsWithPlacements"),
+            games: n("NumberOfGames"),
+        }))
+    }
+
+    /// Newest first.
+    fn history(&self, id: &str, n: usize, comp: bool) -> R<Vec<Hist>> {
+        let q = if comp { "&queue=competitive" } else { "" };
+        let v = self.get(format!("{}/match-history/v1/history/{id}?startIndex=0&endIndex={n}{q}", self.pd))?;
+        let one = |h: &Value| Some(Hist { mid: text(h, "MatchID")?, start: h["GameStartTime"].as_i64().unwrap_or(0) });
+        Ok(v["History"].as_array().into_iter().flatten().filter_map(one).collect())
+    }
+
+    /// match id -> RR earned, for your last few competitive games
+    fn rr_updates(&self) -> R<HashMap<String, i64>> {
+        let v = self.get(format!(
+            "{}/mmr/v1/players/{}/competitiveupdates?startIndex=0&endIndex=15&queue=competitive",
+            self.pd, self.s.puuid
+        ))?;
+        let one = |m: &Value| Some((text(m, "MatchID")?, m["RankedRatingEarned"].as_i64()?));
+        Ok(v["Matches"].as_array().into_iter().flatten().filter_map(one).collect())
+    }
+
+    /// Finished matches never change, so they're kept on disk: players you've already seen
+    /// load instantly.
+    fn details(&self, mid: &str) -> R<Option<Arc<Match>>> {
+        if let Some((_, d)) = lock(&self.details).iter().find(|(k, _)| k == mid) {
+            return Ok(Some(d.clone()));
+        }
+        let d = match cached_match(mid) {
+            Some(d) => d,
+            None => {
+                let Some(b) = self.bytes("GET", &format!("{}/match-details/v1/matches/{mid}", self.pd), None)? else {
+                    return Ok(None);
+                };
+                let Ok(raw) = serde_json::from_slice::<RawMatch>(&b) else { return Ok(None) };
+                let d = compact(raw);
+                if let Ok(j) = serde_json::to_vec(&d) {
+                    let _ = write_atomic(&match_cache().join(format!("{mid}.json")), &j);
+                }
+                d
+            }
+        };
+        let d = Arc::new(d);
+        let mut c = lock(&self.details);
+        if c.len() >= 40 {
+            c.remove(0); // keep memory flat; the disk has the rest
+        }
+        c.push((mid.to_string(), d.clone()));
+        Ok(Some(d))
+    }
+}
+
+/// Load the name tables early, so the first board already has pictures.
+pub fn warm_up() {
+    tables();
+    prune_match_cache();
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn newest_version_in_log_wins() {
+        let log = "x CI server version: release-11.01-shipping-1-2\r\ny CI server version: release-11.02-shipping-3-4\r\nz";
+        assert_eq!(super::find_version(log).as_deref(), Some("release-11.02-shipping-3-4"));
+        assert_eq!(super::find_version("nothing"), None);
+    }
+}
