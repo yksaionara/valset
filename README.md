@@ -4,10 +4,11 @@
 
 A live VALORANT match tracker plus a settings saver, in one small window made to be read at a glance mid-game: agent faces, rank badges, gun skins and big numbers, with plain words for everything else. You only need the Riot Client open.
 
+- **Ranked only:** the board, tonight's score, recent games and met players all come from competitive matches. Other modes are skipped.
 - **Live match:** rank, RR, peak rank, win rate, K/D, HS%, recent form, parties (duo / trio / stacks) and skins for all ten players. It fills in by itself when you hit agent select.
 - **Player hints:** win and loss streaks, possible smurfs, possible win traders, players off their main agent, and a rough team edge.
 - **Players you've met:** valset remembers who was in your matches. Tag someone *good* or *avoid*, write a note, and it shows up (with a warning for *avoid*) the next time you're in a game together.
-- **Your session:** tonight's wins, losses and RR, your rank progress, and a recap card after every match.
+- **Your session:** tonight's ranked wins, losses and RR, your rank progress, and a recap card after every match.
 - **Dodge:** a button in agent select, plus a hotkey that works from inside the game.
 - **Settings saves:** save and load your settings per Riot account, without opening, closing and reopening the game. Before a load it shows exactly what would change.
 - **Updates itself** from this repo's releases. It asks before installing.
@@ -71,7 +72,7 @@ The four tabs are **Live**, **Players**, **Saves** and **Options**. Everything w
 | `Enter` | Save, load, change or open the highlighted row |
 | `N` | Write a note on the picked player |
 | `T` | Tag the picked player: good → avoid → none |
-| `D` | Dodge (agent select only, asks Y to confirm) |
+| `D` | Dodge (ranked agent select only, asks Y to confirm) |
 | `Del` | Delete the highlighted save, or clear a player's note and tag |
 | `U` | Undo the last load (Saves) |
 | `/` | Search players (Players) |
@@ -81,17 +82,17 @@ The four tabs are **Live**, **Players**, **Saves** and **Options**. Everything w
 
 ### Between matches
 
-In the menus, Live shows your rank filling up towards the next one, your last match, and tonight's games as agent faces with won or lost and the RR. "Tonight" is your run of games with no break longer than 2½ hours. The top bar keeps tonight's score on every screen.
+In the menus, Live shows your rank filling up towards the next one, your last ranked match, and tonight's games as agent faces with won or lost and the RR. "Tonight" is your run of ranked games with no break longer than 2½ hours. The top bar keeps tonight's score on every screen.
 
 ### Notes and tags
 
-Pick a player and press **N** to write a note, or click **Good** or **Avoid** to mark them. The next time they're in your match it shows on their row, and an *avoid* tag also pops up a warning, in agent select too, so you still have time to dodge.
+Pick a player and press **N** to write a note, or click **Good** or **WinTrader/avoid** to mark them. The next time they're in your match it shows on their row, and an *avoid* tag also pops up a warning, in agent select too, so you still have time to dodge.
 
 **Players** (`2`) lists everyone you've met, tagged players first. Your notes stay on this PC in `profiles\players.json`, next to your saves. Players who hide their name show as their agent; valset never shows or stores the name they hid.
 
 ### Staying out of your game's way
 
-valset is a native Windows program written in Rust. It draws its own window without a browser or the GPU, and only when something changes or moves (the animations run at up to 60 frames a second while the game is open, and you can turn them off in **Options**). In the menus it asks the Riot Client on your PC whether a match has started, so it doesn't use the internet at all until agent select. Once a match has loaded it only checks now and then for the match ending. Finished matches and pictures are kept on disk, so players and agents you've already seen load instantly.
+valset is a native Windows program written in Rust. It draws its own window without a browser or the GPU, and only when something changes or moves (the animations run at up to 60 frames a second while the game is open, and you can turn them off in **Options**). In the menus it asks the Riot Client on your PC whether a match has started, so it doesn't use the internet at all until agent select. Once a match has loaded it only checks now and then for the match ending, and reads the ranks again every 3 minutes in case Riot was late with someone's last game. Finished matches and pictures are kept on disk, so players and agents you've already seen load instantly.
 
 ### Parties
 

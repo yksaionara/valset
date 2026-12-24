@@ -90,7 +90,7 @@ fn tags(p: &Player) -> Vec<Tag> {
     let mut v = vec![];
     let big = |t: Tag| Tag { big: true, ..t };
     match p.memo.tag.as_str() {
-        "avoid" => v.push(big(Tag::new("AVOID", ACCENT, "You marked them avoid"))),
+        "avoid" => v.push(big(Tag::new("AVOID", ACCENT, "You marked them WinTrader/avoid"))),
         "good" => v.push(big(Tag::new("GOOD", GOOD, "You marked them good"))),
         _ => {}
     }
@@ -209,17 +209,26 @@ impl Ui {
     fn button_w(&self, label: &str) -> i32 {
         self.cv.width(label, self.d(13.0), Bold) + self.d(22.0)
     }
-    /// A row of equally wide buttons along the bottom of a list; it slides up.
+    /// A row of buttons along the bottom of a list, equally wide if every label fits; it slides up.
     fn button_bar(&mut self, area: Rect, all: &[(&str, &str, Col, Act, &str)]) {
         let e = ease_out(self.anim.enter(("bar", self.tab as u8, all.len()), 0.1, 0.35));
         let area = rect(area.x, area.y + ((1.0 - e) * area.h as f32) as i32, area.w, area.h);
         let (gap, th) = (self.d(8.0), self.theme());
         self.cv.fill(area, th.panel);
         self.cv.fill(rect(area.x, area.y, area.w, 1), th.line);
-        let w = ((area.w - gap * (all.len() as i32 + 1)) / all.len().max(1) as i32).min(self.d(190.0));
-        let x0 = area.x + (area.w - w * all.len() as i32 - gap * (all.len() as i32 - 1)) / 2;
+        let n = all.len().max(1) as i32;
+        let room = area.w - gap * (n + 1);
+        let mut ws: Vec<i32> = all.iter().map(|b| self.button_w(b.1)).collect();
+        if ws.iter().any(|w| *w > room / n) {
+            let extra = (room - ws.iter().sum::<i32>()) / n;
+            ws.iter_mut().for_each(|w| *w += extra);
+        } else {
+            ws.fill((room / n).min(self.d(190.0)));
+        }
+        let mut x = area.x + (area.w - ws.iter().sum::<i32>() - gap * (n - 1)) / 2;
         for (i, (icon, label, c, act, tip)) in all.iter().enumerate() {
-            let r = rect(x0 + i as i32 * (w + gap), area.y + gap, w, area.h - 2 * gap);
+            let r = rect(x, area.y + gap, ws[i], area.h - 2 * gap);
+            x += ws[i] + gap;
             self.button(r, icon, label, *c, false, act.clone(), tip);
         }
     }
@@ -450,7 +459,7 @@ impl Ui {
                     self.cv.text(&parts[i].0, rect(px, 0, ws[i], h), size, Bold, parts[i].1, Left);
                     px += ws[i];
                 }
-                self.hit(rect(at, 0, total, h), Act::None, format!("Tonight: {} won, {} lost, {rr:+} RR", s.w, s.l));
+                self.hit(rect(at, 0, total, h), Act::None, format!("Ranked tonight: {} won, {} lost, {rr:+} RR", s.w, s.l));
             }
         }
     }
@@ -705,21 +714,17 @@ impl Ui {
             }
             ok
         };
-        for _ in 0..2 {
-            c.nums += take(c.num_w) as i32;
-        }
+        c.nums += take(c.num_w) as i32;
+        // skins come early, so they show without a wide window; one-line rows also put labels here
         let gun = d(74.0);
-        if !two && take(gun) {
+        if (!two || guns) && take(gun) {
             c.gun_w = gun;
         }
-        if c.nums == 2 {
+        for _ in 0..2 {
             c.nums += take(c.num_w) as i32;
         }
         if !take(c.form_w) {
             c.form_w = 0;
-        }
-        if two && guns && take(gun) {
-            c.gun_w = gun;
         }
         c.rank_text = take(d(78.0));
         c.rank_w = h + if c.rank_text { d(78.0) } else { 0 };
@@ -1100,15 +1105,17 @@ impl Ui {
         if !p.me {
             let e = ease_out(self.anim.enter(("pbuttons", wide), 0.2, 0.45));
             let (gap, bh) = (d(8.0), d(32.0));
-            let bw = (w - 2 * gap) / 3;
+            // the long label gets the room it needs, the other two share the rest
+            let long = (self.button_w("WinTrader/avoid") + d(20.0)).min(w * 6 / 10);
+            let bw = (w - 2 * gap - long) / 2;
             let y = r.bottom() - d(12.0) - bh + ((1.0 - e) * d(50.0) as f32) as i32;
             let tag = p.memo.tag.as_str();
             for (i, (icon, label, c, on, act, tip)) in [
                 ("\u{E70F}", "Note", 0xc3d0f2, false, Act::Note, "Write something about them (N)"),
                 ("\u{E8E1}", "Good", GOOD, tag == "good", Act::Tag("good"), "Mark them as a good player (T)"),
-                ("\u{E8E0}", "Avoid", ACCENT, tag == "avoid", Act::Tag("avoid"), "Warn me next time I'm with them (T)"),
+                ("\u{E8E0}", "WinTrader/avoid", ACCENT, tag == "avoid", Act::Tag("avoid"), "Warn me next time I'm with them (T)"),
             ].into_iter().enumerate() {
-                self.button(rect(x0 + i as i32 * (bw + gap), y, bw, bh), icon, label, c, on, act, tip);
+                self.button(rect(x0 + i as i32 * (bw + gap), y, if i == 2 { long } else { bw }, bh), icon, label, c, on, act, tip);
             }
         }
         self.cv.clip(before);
@@ -1174,16 +1181,16 @@ impl Ui {
         if let Some(l) = &s.last {
             let (e, dy) = part(self, 1);
             let h = self.d(88.0);
-            self.cv.text("Last match", rect(r.x, y + dy, r.w, head), self.d(13.0), Bold, MUTED, Left);
+            self.cv.text("Last ranked match", rect(r.x, y + dy, r.w, head), self.d(13.0), Bold, MUTED, Left);
             self.draw_recap(rect(r.x, y + head + dy, r.w, h), l);
             self.cv.tint(rect(r.x, y + dy, r.w, head + h), page, 1.0 - e);
             y += head + h;
         }
         if s.games.is_empty() {
-            let t = "No ranked games tonight. Players show up here when your next match starts.";
+            let t = "No ranked games tonight. Players show up here when your next ranked match starts.";
             self.wrap(t, rect(r.x, y + pad, r.w, area.bottom() - y), size);
         } else {
-            let t = format!("Tonight: {} won, {} lost", s.w, s.l);
+            let t = format!("Ranked tonight: {} won, {} lost", s.w, s.l);
             self.cv.text(&t, rect(r.x, y, r.w, head), self.d(13.0), Bold, MUTED, Left);
             y += head;
         }
@@ -1348,7 +1355,7 @@ impl Ui {
             x += f + self.d(10.0);
             let mut e = r.right() - pad;
             let tag = match p.tag.as_str() {
-                "avoid" => Some(Tag::new("AVOID", ACCENT, "You marked them avoid")),
+                "avoid" => Some(Tag::new("AVOID", ACCENT, "You marked them WinTrader/avoid")),
                 "good" => Some(Tag::new("GOOD", GOOD, "You marked them good")),
                 _ => None,
             };
@@ -1375,7 +1382,7 @@ impl Ui {
             self.button_bar(rect(area.x, area.bottom() - foot, area.w, foot), &[
                 ("\u{E70F}", "Note", 0xc3d0f2, Act::Note, "Write something about them (N)"),
                 ("\u{E8E1}", "Good", GOOD, Act::Tag("good"), "Mark them as a good player (T)"),
-                ("\u{E8E0}", "Avoid", ACCENT, Act::Tag("avoid"), "Warn me next time I'm with them (T)"),
+                ("\u{E8E0}", "WinTrader/avoid", ACCENT, Act::Tag("avoid"), "Warn me next time I'm with them (T)"),
                 ("\u{E74D}", "Clear", MUTED, Act::Clear, "Remove the note and mark (Del)"),
             ]);
         }

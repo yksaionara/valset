@@ -149,7 +149,7 @@ unsafe fn place(hwnd: HWND, ui: &Ui) -> bool {
         }
     }
     let d = ui.dpi;
-    SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, (460.0 * d) as i32, (620.0 * d) as i32, SWP_NOMOVE | SWP_NOZORDER);
+    SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, (520.0 * d) as i32, (620.0 * d) as i32, SWP_NOMOVE | SWP_NOZORDER);
     false
 }
 

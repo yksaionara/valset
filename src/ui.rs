@@ -762,7 +762,7 @@ impl Ui {
                 if self.view.board.as_ref().is_some_and(|b| b.phase == crate::riot::Phase::Select) {
                     self.act(Act::Dodge);
                 } else {
-                    self.say(Kind::Info, "You can only dodge in agent select");
+                    self.say(Kind::Info, "You can only dodge here in ranked agent select");
                 }
             }
             _ => {}

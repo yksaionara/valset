@@ -363,7 +363,7 @@ impl Api for DemoApi {
             None => Mmr { tier: 13, rr: my_rr, peak: 15, wins: 22, games: 41 },
         }))
     }
-    fn history(&self, id: &str, n: usize, _: bool) -> R<Vec<Hist>> {
+    fn history(&self, id: &str, n: usize) -> R<Vec<Hist>> {
         Ok(lock(&self.w).history.get(id).map(|h| h.iter().take(n).cloned().collect()).unwrap_or_default())
     }
     fn rr_updates(&self) -> R<HashMap<String, i64>> {
