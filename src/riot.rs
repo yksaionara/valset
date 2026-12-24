@@ -5,9 +5,9 @@ use crate::util::*;
 use base64::{engine::general_purpose as b64, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// base64 of {"platformType":"PC","platformOS":"Windows",...} exactly as the game sends it
@@ -15,6 +15,8 @@ const PLATFORM: &str = "ew0KCSJwbGF0Zm9ybVR5cGUiOiAiUEMiLA0KCSJwbGF0Zm9ybU9TIjog
 pub const SKIN_SOCKET: &str = "bcef87d6-209b-46c6-8b19-fbe40bd95abc";
 pub const SHOWN_WEAPONS: [(&str, &str); 2] =
     [("Vandal", "9c82e19d-4575-0200-1a81-3eacf00cf872"), ("Phantom", "ee8e8d15-496b-07ac-e5f6-8fae5d4c7b1a")];
+/// The only kind of match valset looks at.
+pub const RANKED: &str = "competitive";
 pub const MATCH_FORMAT: i64 = 2; // bump when Match keeps something new, so old cache files get refetched
 
 #[derive(Clone, Debug, Default)]
@@ -324,7 +326,7 @@ pub trait Api: Send + Sync {
     fn loadouts(&self, cur: &Current) -> R<HashMap<String, Skins>>;
     fn names(&self, ids: &[String]) -> R<HashMap<String, String>>;
     fn mmr(&self, id: &str) -> R<Option<Mmr>>;
-    fn history(&self, id: &str, n: usize, comp: bool) -> R<Vec<Hist>>;
+    fn history(&self, id: &str, n: usize) -> R<Vec<Hist>>;
     fn rr_updates(&self) -> R<HashMap<String, i64>>;
     fn details(&self, mid: &str) -> R<Option<Arc<Match>>>;
 }
@@ -362,7 +364,6 @@ pub struct RealApi {
     glz: String,
     pd: String,
     shared: String,
-    act: OnceLock<String>,
     details: Mutex<Vec<(String, Arc<Match>)>>,
 }
 
@@ -375,7 +376,6 @@ impl RealApi {
             glz: format!("https://glz-{region}-1.{shard}.a.pvp.net"),
             pd: format!("https://pd.{shard}.a.pvp.net"),
             shared: format!("https://shared.{shard}.a.pvp.net"),
-            act: OnceLock::new(),
             details: Mutex::new(vec![]),
             s,
         }
@@ -402,17 +402,59 @@ impl RealApi {
     fn pregame_id(&self) -> R<Option<String>> {
         Ok(text(&self.get(format!("{}/pregame/v1/players/{}", self.glz, self.s.puuid))?, "MatchID"))
     }
-    fn active_act(&self) -> R<String> {
-        if let Some(a) = self.act.get() {
+    /// The act being played. Kept for an hour for the whole program: the list is a big download,
+    /// and every rank needs it. Whoever asks first fetches it, the others wait for that.
+    fn acts(&self) -> R<Arc<Acts>> {
+        static CUR: Mutex<Option<(f64, Arc<Acts>)>> = Mutex::new(None);
+        let mut cur = lock(&CUR);
+        if let Some((_, a)) = cur.as_ref().filter(|(at, _)| now() - at < 3600.0) {
             return Ok(a.clone());
         }
-        let c = self.get(format!("{}/content-service/v3/content", self.shared))?;
-        let act = c["Seasons"].as_array().into_iter().flatten().find(|x| x["IsActive"] == true && x["Type"] == "act");
-        match act.and_then(|x| text(x, "ID")) {
-            Some(id) => Ok(self.act.get_or_init(|| id).clone()),
-            None => Ok(String::new()), // not remembered, so the next player asks again
+        let got = self.get(format!("{}/content-service/v3/content", self.shared)).ok().and_then(|c| find_acts(&c));
+        if let Some(a) = got {
+            *cur = Some((now(), Arc::new(a)));
+        }
+        match cur.as_ref() {
+            Some((_, a)) => Ok(a.clone()),
+            // without it everyone would look unranked
+            None => err("Couldn't find out which act it is."),
         }
     }
+}
+
+pub struct Acts {
+    now: String,
+    old: HashSet<String>, // from before Ascendant existed
+}
+
+fn find_acts(content: &Value) -> Option<Acts> {
+    let all = || content["Seasons"].as_array().into_iter().flatten();
+    let now = all().find(|x| x["IsActive"] == true && x["Type"] == "act").and_then(|x| text(x, "ID"))?;
+    // Ascendant arrived in June 2022
+    let old = all().filter(|x| x["StartTime"].as_str().is_some_and(|s| s < "2022-06-15")).filter_map(|x| text(x, "ID")).collect();
+    Some(Acts { now, old })
+}
+
+/// Rank, peak and wins from Riot's reply about one player.
+fn read_mmr(v: &Value, acts: &Acts) -> Mmr {
+    let seasons = &v["QueueSkills"]["competitive"]["SeasonalInfoBySeasonID"];
+    let mut peak = 0;
+    for (id, s) in seasons.as_object().into_iter().flatten() {
+        let wins = s["WinsByTier"].as_object().into_iter().flat_map(|m| m.keys()).filter_map(|t| t.parse::<i64>().ok());
+        let best = wins.chain(s["CompetitiveTier"].as_i64()).max().unwrap_or(0);
+        // Immortal and Radiant moved up three places to make room for Ascendant
+        peak = peak.max(if best > 20 && acts.old.contains(id) { best + 3 } else { best });
+    }
+    let cur = &seasons[acts.now.as_str()];
+    let n = |k: &str| cur[k].as_i64().unwrap_or(0);
+    let (mut tier, mut rr) = (n("CompetitiveTier"), n("RankedRating"));
+    // the result of their last ranked game wins if the act's summary says something else
+    let last = &v["LatestCompetitiveUpdate"];
+    let after = last["TierAfterUpdate"].as_i64().unwrap_or(0);
+    if last["SeasonID"] == acts.now.as_str() && after > 0 && after != tier {
+        (tier, rr) = (after, last["RankedRatingAfterUpdate"].as_i64().unwrap_or(0));
+    }
+    Mmr { tier, rr, peak: peak.max(tier), wins: n("NumberOfWinsWithPlacements"), games: n("NumberOfGames") }
 }
 
 fn rows(list: &Value, team: Option<&str>) -> Vec<Row> {
@@ -510,29 +552,12 @@ impl Api for RealApi {
         if v.is_null() {
             return Ok(None);
         }
-        let seasons = &v["QueueSkills"]["competitive"]["SeasonalInfoBySeasonID"];
-        let mut peak = 0;
-        for s in seasons.as_object().into_iter().flat_map(|m| m.values()) {
-            peak = peak.max(s["CompetitiveTier"].as_i64().unwrap_or(0));
-            for t in s["WinsByTier"].as_object().into_iter().flat_map(|m| m.keys()) {
-                peak = peak.max(t.parse().unwrap_or(0));
-            }
-        }
-        let cur = &seasons[self.active_act()?.as_str()];
-        let n = |k: &str| cur[k].as_i64().unwrap_or(0);
-        Ok(Some(Mmr {
-            tier: n("CompetitiveTier"),
-            rr: n("RankedRating"),
-            peak,
-            wins: n("NumberOfWinsWithPlacements"),
-            games: n("NumberOfGames"),
-        }))
+        Ok(Some(read_mmr(&v, &*self.acts()?)))
     }
 
-    /// Newest first.
-    fn history(&self, id: &str, n: usize, comp: bool) -> R<Vec<Hist>> {
-        let q = if comp { "&queue=competitive" } else { "" };
-        let v = self.get(format!("{}/match-history/v1/history/{id}?startIndex=0&endIndex={n}{q}", self.pd))?;
+    /// Ranked games only, newest first.
+    fn history(&self, id: &str, n: usize) -> R<Vec<Hist>> {
+        let v = self.get(format!("{}/match-history/v1/history/{id}?startIndex=0&endIndex={n}&queue={RANKED}", self.pd))?;
         let one = |h: &Value| Some(Hist { mid: text(h, "MatchID")?, start: h["GameStartTime"].as_i64().unwrap_or(0) });
         Ok(v["History"].as_array().into_iter().flatten().filter_map(one).collect())
     }
@@ -585,6 +610,43 @@ pub fn warm_up() {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn acts() -> Acts {
+        find_acts(&json!({"Seasons": [
+            {"ID": "old", "Type": "act", "IsActive": false, "StartTime": "2021-03-02T00:00:00Z"},
+            {"ID": "ep", "Type": "episode", "IsActive": true, "StartTime": "2026-01-01T00:00:00Z"},
+            {"ID": "now", "Type": "act", "IsActive": true, "StartTime": "2026-11-01T00:00:00Z"},
+        ]})).unwrap()
+    }
+    fn reply(tier: i64, after: i64, season: &str) -> Value {
+        json!({
+            "QueueSkills": {"competitive": {"SeasonalInfoBySeasonID": {
+                "now": {"CompetitiveTier": tier, "RankedRating": 10, "NumberOfGames": 9, "NumberOfWinsWithPlacements": 4},
+            }}},
+            "LatestCompetitiveUpdate": {"SeasonID": season, "TierAfterUpdate": after, "RankedRatingAfterUpdate": 70},
+        })
+    }
+
+    #[test]
+    fn last_game_decides_the_rank() {
+        let m = read_mmr(&reply(24, 23, "now"), &acts());
+        assert_eq!((m.tier, m.rr, m.peak), (23, 70, 24)); // dropped from Immortal 1 to Ascendant 3
+        let m = read_mmr(&reply(24, 23, "old"), &acts());
+        assert_eq!((m.tier, m.rr), (24, 10)); // a game from another act says nothing about now
+        let m = read_mmr(&reply(0, 0, "now"), &acts());
+        assert_eq!((m.tier, m.peak), (0, 0));
+    }
+
+    #[test]
+    fn peaks_from_before_ascendant_move_up() {
+        let v = json!({"QueueSkills": {"competitive": {"SeasonalInfoBySeasonID": {
+            "old": {"CompetitiveTier": 20, "WinsByTier": {"19": 3, "21": 1}},
+        }}}});
+        assert_eq!(read_mmr(&v, &acts()).peak, 24);
+        assert!(find_acts(&Value::Null).is_none());
+    }
+
     #[test]
     fn newest_version_in_log_wins() {
         let log = "x CI server version: release-11.01-shipping-1-2\r\ny CI server version: release-11.02-shipping-3-4\r\nz";

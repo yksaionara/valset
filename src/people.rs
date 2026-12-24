@@ -1,7 +1,7 @@
 //! Players you've met: who was in your matches, how those games went, and your own notes and
 //! tags. Everything stays on this PC in profiles/players.json, next to your saves. The name of
 //! someone who hides it is never stored.
-use crate::riot::Match;
+use crate::riot::{Match, RANKED};
 use crate::tables::Tables;
 use crate::util::*;
 use serde::{Deserialize, Serialize};
@@ -185,12 +185,13 @@ pub fn listing() -> Vec<(String, Person)> {
     })
 }
 
-/// Fill in the people from finished matches, with results. Only matches you played in count.
+/// Fill in the people from finished matches, with results. Only ranked matches you played in count.
 pub fn seed<M: std::ops::Deref<Target = Match>>(me: &str, matches: impl Iterator<Item = (String, M)>, t: &Tables) {
     let done = with(|d| (d.seeded.clone(), false));
     let mut fresh = vec![];
     for (mid, m) in matches.filter(|(mid, _)| !done.contains(mid)) {
-        let Some(mine) = m.players.iter().find(|p| p.subject == me) else {
+        let ranked = m.info.queue.as_deref() == Some(RANKED);
+        let Some(mine) = m.players.iter().find(|p| ranked && p.subject == me) else {
             fresh.push((mid, 0, vec![]));
             continue;
         };

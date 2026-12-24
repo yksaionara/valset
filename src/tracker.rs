@@ -98,7 +98,7 @@ pub struct Recent {
 /// K/D, HS%, results and who they queued with, from a player's last few competitive games.
 pub fn recent_stats(api: &dyn Api, id: &str, t: &Tables) -> R<Recent> {
     let mut out = Recent::default();
-    for h in api.history(id, RECENT, true)? {
+    for h in api.history(id, RECENT)? {
         let Some(d) = api.details(&h.mid)? else { continue };
         let Some(g) = player_game(&d, &h.mid, id, t) else { continue };
         out.games.push(g);
@@ -407,11 +407,11 @@ pub struct Tonight {
     pub last: Option<Recap>,
 }
 
-/// Your games back to back with no long break, the RR they gave, and a recap of the newest one.
+/// Your ranked games back to back with no long break, the RR they gave, and a recap of the newest one.
 /// `names` holds the players whose names you were allowed to see.
 pub fn session(api: &dyn Api, names: &HashMap<String, String>, t: &Tables) -> R<Tonight> {
     let me = &api.session().puuid;
-    let hist = api.history(me, 15, false)?;
+    let hist = api.history(me, 15)?;
     let rr = if hist.is_empty() { HashMap::new() } else { api.rr_updates()? };
     let mut out = Tonight { newest: hist.first().map(|h| h.mid.clone()), ..Default::default() };
     let mut prev = now_ms() as f64;
@@ -431,7 +431,7 @@ pub fn session(api: &dyn Api, names: &HashMap<String, String>, t: &Tables) -> R<
     out.l = out.games.iter().filter(|g| g.counts() && !g.won).count();
     let rrs: Vec<i64> = out.games.iter().filter_map(|g| g.rr).collect();
     out.rr = (!rrs.is_empty()).then(|| rrs.iter().sum());
-    if let Some(m) = api.mmr(me)? {
+    if let Some(m) = api.mmr(me).unwrap_or(None) {
         out.rank = Some(rank(t, m.tier, m.rr));
         out.next_rank = (m.tier > 2 && m.tier < 24).then(|| rank(t, m.tier + 1, 0));
     }

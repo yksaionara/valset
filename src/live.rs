@@ -18,7 +18,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const ARM_SECONDS: f64 = 3.0; // the second hotkey press must come within this
-const SESSION_TRIES: u32 = 15; // Riot can take a few minutes to list a finished match
+const SESSION_TRIES: u32 = 24; // Riot can take a few minutes to list a finished match
+const RANKS_AGAIN: f64 = 180.0; // Riot can be late with someone's last game, so ranks are read again
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -53,6 +54,8 @@ struct State {
     loadouts: HashMap<String, Skins>,
     loadout_phase: Option<Phase>,
     loadout_at: f64,
+    ranks_phase: Option<Phase>,
+    ranks_at: f64,
     parties: HashMap<String, String>,
     parties_at: f64,
     my_party: Option<HashMap<String, String>>,
@@ -67,6 +70,7 @@ struct State {
     seen: HashMap<String, String>,
     recorded: HashSet<String>,
     alerted: HashSet<(String, String)>,
+    skipped: String, // the last match that was left out because it isn't ranked
 }
 
 impl State {
@@ -77,8 +81,8 @@ impl State {
         self.names.clear();
         self.loadouts.clear();
         self.parties.clear();
-        (self.loadout_phase, self.my_party) = (None, None);
-        (self.loadout_at, self.parties_at) = (0.0, 0.0);
+        (self.loadout_phase, self.ranks_phase, self.my_party) = (None, None, None);
+        (self.loadout_at, self.ranks_at, self.parties_at) = (0.0, 0.0, 0.0);
     }
     fn mid(&self) -> &str {
         self.cur.as_ref().map_or("", |c| &c.mid)
@@ -122,8 +126,8 @@ impl Live {
             back,
             view: Mutex::new(View::default()),
             st: Mutex::new(State { due: Some(0.0), ..Default::default() }),
-            ranks: Mutex::new(pool(4)),
-            stats: Mutex::new(pool(2)),
+            ranks: Mutex::new(pool(5)),
+            stats: Mutex::new(pool(3)),
         });
         let me = l.clone();
         spawn(move || {
@@ -191,7 +195,7 @@ impl Live {
             if o.phase == Phase::Game {
                 let mut st = lock(&self.st);
                 (st.wait, st.announce, st.tries) = (Some(o.mid.clone()), Some(o.mid.clone()), 0);
-                st.due = Some(now() + 8.0);
+                st.due = Some(now() + 3.0);
             }
         }
     }
@@ -234,9 +238,20 @@ impl Live {
             self.set_board(None);
             return Ok(1.0);
         };
+        // a ranked match that's already on the board stays, even if Riot leaves the mode out later
+        if cur.queue != RANKED && lock(&self.st).mid() != cur.mid {
+            self.set_board(None);
+            let mut st = lock(&self.st);
+            st.new_match();
+            if st.skipped != cur.mid {
+                st.skipped = cur.mid;
+                self.event(Kind::Info, format!("{} isn't ranked, so this match is skipped", queue_name(&cur.queue)));
+            }
+            return Ok(3.0);
+        }
         let t = tables();
         let ids: Vec<String> = cur.players.iter().map(|p| p.puuid.clone()).collect();
-        let (fresh, missing, want_loadouts, want_mine, want_parties);
+        let (fresh, ranks, missing, want_loadouts, want_mine, want_parties);
         {
             let mut st = lock(&self.st);
             if st.mid() != cur.mid {
@@ -247,6 +262,15 @@ impl Live {
             }
             st.cur = Some(cur.clone());
             fresh = ids.iter().filter(|i| st.queued.insert((*i).clone())).cloned().collect::<Vec<_>>();
+            // everyone new; everyone again when the match starts and every few minutes; and soon
+            // again whoever's rank couldn't be read
+            let age = now() - st.ranks_at;
+            let all = st.ranks_phase != Some(cur.phase) || age > RANKS_AGAIN;
+            let failed = |i: &String| age > 20.0 && st.cache.get(i).is_some_and(|p| matches!(p.mmr, Some(None)));
+            ranks = ids.iter().filter(|i| all || fresh.contains(*i) || failed(i)).cloned().collect::<Vec<_>>();
+            if !ranks.is_empty() {
+                (st.ranks_phase, st.ranks_at) = (Some(cur.phase), now());
+            }
             missing = ids.iter().filter(|i| !st.names.contains_key(*i)).cloned().collect::<Vec<_>>();
             // Riot can hand back empty loadouts early on, so ask again until everyone's are in
             let have = ids.iter().filter(|i| st.loadouts.get(*i).is_some_and(|s| !s.is_empty())).count();
@@ -254,18 +278,31 @@ impl Live {
             want_mine = st.my_party.is_none();
             want_parties = now() - st.parties_at > 10.0;
         }
-        for id in &fresh {
-            let (me, api, id, mid) = (self.clone(), api.clone(), id.clone(), cur.mid.clone());
+        for id in ranks {
+            let (me, api, mid) = (self.clone(), api.clone(), cur.mid.clone());
             let _ = lock(&self.ranks).send(Box::new(move || {
+                if lock(&me.st).mid() != mid {
+                    return;
+                }
                 let m = api.mmr(&id).unwrap_or(None);
-                me.learned(&mid, &id, |p| p.mmr = Some(m));
+                // a failed try never replaces a rank that's already known
+                me.learned(&mid, &id, |p| if m.is_some() || p.mmr.is_none() { p.mmr = Some(m) });
             }));
         }
         for id in fresh {
             let (me, api, mid) = (self.clone(), api.clone(), cur.mid.clone());
             let _ = lock(&self.stats).send(Box::new(move || {
-                if lock(&me.st).mid() != mid {
-                    return;
+                // match details are big downloads: let the ranks go first
+                for _ in 0..50 {
+                    let st = lock(&me.st);
+                    if st.mid() != mid {
+                        return;
+                    }
+                    if st.cur.iter().flat_map(|c| &c.players).all(|p| st.cache.get(&p.puuid).is_some_and(|x| x.mmr.is_some())) {
+                        break;
+                    }
+                    drop(st);
+                    std::thread::sleep(Duration::from_millis(100));
                 }
                 let s = recent_stats(&*api, &id, &tables()).unwrap_or_default();
                 me.learned(&mid, &id, |p| p.stats = Some(s));
@@ -299,7 +336,7 @@ impl Live {
         // so just check now and then for the match ending
         let st = lock(&self.st);
         let loading = ids.iter().any(|i| st.cache.get(i).is_none_or(|p| p.stats.is_none() || p.mmr.is_none()));
-        Ok(if cur.phase == Phase::Select || loading { 1.5 } else { 6.0 })
+        Ok(if cur.phase == Phase::Select || loading { 1.5 } else { 4.0 })
     }
 
     fn learned(&self, mid: &str, id: &str, f: impl FnOnce(&mut Prof)) {
@@ -399,13 +436,15 @@ impl Live {
         if st.api.as_ref().is_some_and(|a| a.session().puuid != me) {
             return Ok(()); // switched accounts meanwhile
         }
-        if st.wait.is_some() && s.newest != st.wait && st.tries < SESSION_TRIES {
+        // the match can be listed a little before its RR and your new rank are
+        let there = s.newest == st.wait && s.last.as_ref().is_some_and(|l| l.game.rr.is_some());
+        if st.wait.is_some() && !there && st.tries < SESSION_TRIES {
             st.tries += 1;
-            st.due = Some(now() + 20.0);
+            st.due = Some(now() + if st.tries <= 12 { 5.0 } else { 20.0 });
         } else {
             st.wait = None;
         }
-        let done = s.last.as_ref().filter(|l| st.announce.as_ref() == Some(&l.game.mid)).cloned();
+        let done = s.last.as_ref().filter(|l| st.wait.is_none() && st.announce.as_ref() == Some(&l.game.mid)).cloned();
         if done.is_some() {
             st.announce = None;
         }
