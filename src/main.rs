@@ -4,15 +4,18 @@
 mod anim;
 mod cli;
 mod demo;
+mod fill;
 mod gfx;
 mod images;
 mod live;
+mod mine;
 mod people;
 mod riot;
 mod saves;
 mod screens;
 mod tables;
 mod tracker;
+mod tray;
 mod ui;
 mod updater;
 mod util;
@@ -35,6 +38,8 @@ thread_local!(static MOVING: Cell<bool> = const { Cell::new(false) }); // the la
 /// A title bar with close and minimise, and no way to resize.
 const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 const TIMER: usize = 1;
+thread_local!(static TRAY: RefCell<tray::Tray> = RefCell::new(tray::Tray::default()));
+thread_local!(static TASKBAR: Cell<u32> = const { Cell::new(0) }); // Explorer sends this when it (re)starts
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// Run `f` on the window's state. None if there is none yet, or if Windows called back into us
@@ -49,14 +54,17 @@ fn main() {
     if !args.is_empty() && !demo {
         std::process::exit(cli::run(&args));
     }
-    std::process::exit(window(demo));
+    std::process::exit(window(demo, args.get(1).is_some_and(|a| a == "match")));
 }
 
-fn window(demo: bool) -> i32 {
+fn window(demo: bool, hold: bool) -> i32 {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let (back, sim): (Arc<dyn riot::Backend>, _) = if demo {
         demo::isolate();
         let d = Arc::new(demo::Demo::new());
+        if hold {
+            d.hold();
+        }
         (d.clone(), Some(d))
     } else {
         live::spawn(updater::cleanup);
@@ -88,6 +96,7 @@ fn window(demo: bool) -> i32 {
         UI.with(|u| *u.borrow_mut() = Some(ui));
         place(hwnd);
         set_window(hwnd);
+        TASKBAR.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
         ShowWindow(hwnd, SW_SHOWNORMAL);
         wake(); // anything that finished before the window existed
         frames(hwnd);
@@ -191,6 +200,14 @@ unsafe fn changed(hwnd: HWND) {
     }
 }
 
+/// Bring the icon next to the clock up to date.
+unsafe fn tray(hwnd: HWND) {
+    let Some(score) = with(|u| u.tray_score()) else { return };
+    let size = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(hwnd).max(96)).max(16);
+    let app = LoadIconW(GetModuleHandleW(std::ptr::null()), 1 as _);
+    TRAY.with(|t| if let Ok(mut t) = t.try_borrow_mut() { t.set(hwnd, score, app, size) });
+}
+
 fn down(k: u16) -> bool {
     unsafe { GetKeyState(k as i32) < 0 }
 }
@@ -230,7 +247,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let mut m: MSG = std::mem::zeroed();
             while PeekMessageW(&mut m, hwnd, WM_WAKE, WM_WAKE, PM_REMOVE) != 0 {}
             with(|u| u.on_wake());
+            tray(hwnd);
             changed(hwnd);
+            0
+        }
+        tray::WM_TRAY => {
+            if matches!(lp as u32, WM_LBUTTONUP | WM_RBUTTONUP) {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                SetForegroundWindow(hwnd);
+            }
+            0
+        }
+        m if m != 0 && m == TASKBAR.get() => {
+            TRAY.with(|t| if let Ok(mut t) = t.try_borrow_mut() { t.lost() });
+            tray(hwnd);
             0
         }
         WM_MOUSEMOVE => {
@@ -257,6 +289,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 u.mouse_move(x, y);
                 u.click(x, y)
             });
+            tray(hwnd); // it can be turned off in Options
             changed(hwnd);
             0
         }
@@ -296,6 +329,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 },
             };
             with(|u| u.key(k));
+            tray(hwnd);
             changed(hwnd);
             0
         }
@@ -314,6 +348,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_DESTROY => {
+            TRAY.with(|t| if let Ok(mut t) = t.try_borrow_mut() { t.remove(hwnd) });
             PostQuitMessage(0);
             0
         }

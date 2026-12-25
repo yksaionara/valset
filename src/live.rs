@@ -2,7 +2,10 @@
 //! hotkey going. The window only redraws when something here changes, so idling costs nothing.
 //!
 //! In the menus only the Riot Client on this PC is asked, no internet. In a match, names and
-//! loadouts are fetched once, ranks load first, then the slower K/D and HS% stats.
+//! loadouts are fetched once, ranks load first, then K/D and HS% from everyone's last three games.
+//! The rest of their act and who queues with whom is filled in behind that, see `fill`.
+use crate::fill::{self, Fill, PAGE};
+use crate::mine::{self, Mine};
 use crate::people;
 use crate::riot::*;
 use crate::tables::tables;
@@ -38,6 +41,7 @@ pub struct View {
     pub game_open: bool,
     pub board: Option<Arc<Board>>,
     pub session: Option<Arc<Tonight>>,
+    pub mine: Option<Arc<Mine>>,
     pub armed_until: f64,
     pub events: Vec<(Kind, String)>,
 }
@@ -118,6 +122,9 @@ pub struct Live {
     st: Mutex<State>,
     ranks: Mutex<Sender<Job>>,
     stats: Mutex<Sender<Job>>,
+    fill: Mutex<Fill>,
+    /// names of people you queue with
+    friends: Mutex<HashMap<String, String>>,
 }
 
 impl Live {
@@ -128,6 +135,13 @@ impl Live {
             st: Mutex::new(State { due: Some(0.0), ..Default::default() }),
             ranks: Mutex::new(pool(5)),
             stats: Mutex::new(pool(3)),
+            fill: Mutex::default(),
+            friends: Mutex::new(HashMap::new()),
+        });
+        let me = l.clone();
+        spawn(move || loop {
+            let wait = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| me.fill_tick())).unwrap_or(3000);
+            std::thread::sleep(Duration::from_millis(wait));
         });
         let me = l.clone();
         spawn(move || {
@@ -165,7 +179,8 @@ impl Live {
             if st.api.is_some() {
                 // another account: its own session and recap
                 (st.due, st.wait, st.announce, st.tries, st.seeded) = (Some(0.0), None, None, 0, false);
-                lock(&self.view).session = None;
+                let mut v = lock(&self.view);
+                (v.session, v.mine) = (None, None);
             }
             st.new_match();
         }
@@ -251,7 +266,7 @@ impl Live {
         }
         let t = tables();
         let ids: Vec<String> = cur.players.iter().map(|p| p.puuid.clone()).collect();
-        let (fresh, ranks, missing, want_loadouts, want_mine, want_parties);
+        let (fresh, ranks, missing, want_loadouts);
         {
             let mut st = lock(&self.st);
             if st.mid() != cur.mid {
@@ -275,8 +290,6 @@ impl Live {
             // Riot can hand back empty loadouts early on, so ask again until everyone's are in
             let have = ids.iter().filter(|i| st.loadouts.get(*i).is_some_and(|s| !s.is_empty())).count();
             want_loadouts = st.loadout_phase != Some(cur.phase) || have < ids.len() && now() - st.loadout_at > 10.0;
-            want_mine = st.my_party.is_none();
-            want_parties = now() - st.parties_at > 10.0;
         }
         for id in ranks {
             let (me, api, mid) = (self.clone(), api.clone(), cur.mid.clone());
@@ -304,8 +317,16 @@ impl Live {
                     drop(st);
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                let s = recent_stats(&*api, &id, &tables()).unwrap_or_default();
+                let t = tables();
+                let hist = api.history(&id, 0, PAGE).ok();
+                let newest = hist.as_deref().unwrap_or_default();
+                let s = recent_stats(&*api, &id, &newest[..newest.len().min(FORM)], &t).unwrap_or_default();
                 me.learned(&mid, &id, |p| p.stats = Some(s));
+                // the older games wait until everyone has something to show
+                let act = api.act_start().unwrap_or(i64::MAX);
+                if lock(&me.st).mid() == mid {
+                    lock(&me.fill).at(&mid).first(&id, hist, act);
+                }
             }));
         }
         if !missing.is_empty() {
@@ -321,22 +342,53 @@ impl Live {
             }
             (st.loadout_phase, st.loadout_at) = (Some(cur.phase), now());
         }
-        if want_mine {
-            let p = api.my_party().unwrap_or_default();
-            lock(&self.st).my_party = Some(p);
-        }
-        if want_parties {
-            let mut p = self.back.party_ids();
-            let mut st = lock(&self.st);
-            p.extend(st.my_party.clone().unwrap_or_default()); // yours is exact, even for non-friends
-            (st.parties, st.parties_at) = (p, now());
-        }
+        self.refresh_parties(&**api);
         self.rebuild();
         // agent select changes by the second; in game the board is fixed once everyone's loaded,
         // so just check now and then for the match ending
         let st = lock(&self.st);
         let loading = ids.iter().any(|i| st.cache.get(i).is_none_or(|p| p.stats.is_none() || p.mmr.is_none()));
         Ok(if cur.phase == Phase::Select || loading { 1.5 } else { 4.0 })
+    }
+
+    /// Who's queued together right now, every 10 seconds. Your own party is asked for until Riot
+    /// answers, then kept for the match.
+    fn refresh_parties(&self, api: &dyn Api) {
+        let (mid, want_mine) = {
+            let st = lock(&self.st);
+            if now() - st.parties_at <= 10.0 {
+                return;
+            }
+            (st.mid().to_string(), st.my_party.is_none())
+        };
+        let mine = if want_mine { api.my_party().ok() } else { None };
+        let mut p = self.back.party_ids();
+        let mut st = lock(&self.st);
+        if st.mid() != mid {
+            return;
+        }
+        if mine.is_some() {
+            st.my_party = mine;
+        }
+        p.extend(st.my_party.clone().unwrap_or_default()); // yours is exact, even for non-friends
+        (st.parties, st.parties_at) = (p, now());
+    }
+
+    /// One more thing for the board from behind the scenes. Stops when the match is over.
+    fn fill_tick(&self) -> u64 {
+        let on = lock(&self.view).board.is_some();
+        let now = {
+            let st = lock(&self.st);
+            st.cur.as_ref().zip(st.api.clone()).filter(|_| on).map(|(c, api)| {
+                (api, c.mid.clone(), c.players.iter().map(|p| (p.puuid.clone(), p.team.clone())).collect())
+            })
+        };
+        let Some((api, mid, who)) = now else {
+            lock(&self.fill).save();
+            return 500;
+        };
+        lock(&self.fill).at(&mid).who = who;
+        fill::step(&self.fill, &*api, &tables(), &|id, n| self.learned(&mid, id, |p| p.take(n)))
     }
 
     fn learned(&self, mid: &str, id: &str, f: impl FnOnce(&mut Prof)) {
@@ -356,7 +408,8 @@ impl Live {
         let mut st = lock(&self.st);
         let (Some(cur), Some(api)) = (&st.cur, &st.api) else { return };
         let me = api.session().puuid.clone();
-        let snap = Snap { me: &me, cur, names: &st.names, parties: &st.parties, loadouts: &st.loadouts, cache: &st.cache };
+        let mine = st.my_party.as_ref().and_then(|p| p.values().next()).map(String::as_str);
+        let snap = Snap { me: &me, cur, names: &st.names, parties: &st.parties, mine, loadouts: &st.loadouts, cache: &st.cache };
         let b = tracker::board(&snap, &t, |id| people::summary(id, &cur.mid));
         self.after_board(&mut st, &b);
         drop(st);
@@ -423,13 +476,19 @@ impl Live {
             let mut st = lock(&self.st);
             (!std::mem::replace(&mut st.seeded, true), st.seen.clone())
         };
+        let mut log = mine::load(&me);
+        let mut new = false;
         if first {
-            // everyone you met in matches already on disk
+            // everyone you met in matches already on disk, and your own games among them
             let files = std::fs::read_dir(match_cache()).into_iter().flatten().flatten();
             let ids = files.filter_map(|f| f.path().file_stem().map(|s| s.to_string_lossy().to_string()));
-            people::seed(&me, ids.filter_map(|m| cached_match(&m).map(|d| (m, Box::new(d)))), &t);
+            people::seed(&me, ids.filter_map(|m| cached_match(&m).map(|d| {
+                new |= mine::add(&mut log, &me, &m, &d, &t);
+                (m, Box::new(d))
+            })), &t);
         }
         let s = tracker::session(&**api, &seen, &t)?;
+        let sum = self.my_games(api, &me, log, new, s.rank.clone(), &t);
         let tonight = s.games.iter().filter_map(|g| Some((g.mid.clone(), api.details(&g.mid).ok()??)));
         people::seed(&me, tonight, &t);
         let mut st = lock(&self.st);
@@ -449,7 +508,10 @@ impl Live {
             st.announce = None;
         }
         drop(st);
-        lock(&self.view).session = Some(Arc::new(s));
+        {
+            let mut v = lock(&self.view);
+            (v.session, v.mine) = (Some(Arc::new(s)), Some(Arc::new(sum)));
+        }
         wake();
         if let Some(g) = done.map(|l| l.game) {
             let rr = g.rr.map(|r| format!("  {r:+} RR")).unwrap_or_default();
@@ -458,6 +520,33 @@ impl Live {
             self.event(if g.won { Kind::Ok } else { Kind::Info }, format!("{up}{word} {}{rr}", g.score));
         }
         Ok(())
+    }
+
+    /// Write down your newest games and what they did to your RR, and add everything up.
+    fn my_games(&self, api: &Arc<dyn Api>, me: &str, mut log: Vec<mine::One>, mut new: bool, now: Option<Rank>, t: &crate::tables::Tables) -> Mine {
+        for h in api.history(me, 0, 15).unwrap_or_default() {
+            if !log.iter().any(|g| g.mid == h.mid) {
+                if let Ok(Some(d)) = api.details(&h.mid) {
+                    new |= mine::add(&mut log, me, &h.mid, &d, t);
+                }
+            }
+        }
+        if log.iter().any(|g| g.rr.is_none()) {
+            new |= mine::add_rr(&mut log, &api.rr_updates().unwrap_or_default());
+        }
+        if new {
+            mine::save(me, &mut log);
+        }
+        // the names of friends you queued with, asked for once
+        let mut ids: Vec<String> = log.iter().take(200).flat_map(|g| g.party.clone()).collect();
+        ids.sort();
+        ids.dedup();
+        let mut names = lock(&self.friends);
+        ids.retain(|i| !names.contains_key(i));
+        for part in ids.chunks(50) {
+            names.extend(api.names(part).unwrap_or_default());
+        }
+        mine::sum(&log, now, &names, t, mine::local_hour)
     }
 
     // ---- dodge
@@ -539,5 +628,53 @@ impl Hotkey {
             UnregisterHotKey(std::ptr::null_mut(), 1);
         });
         let _ = rx.recv_timeout(Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Off;
+    impl Backend for Off {
+        fn connect(&self) -> R<Arc<dyn Api>> { err("off") }
+        fn game_running(&self) -> bool { false }
+        fn loop_state(&self, _: &str) -> Option<String> { None }
+        fn party_ids(&self) -> HashMap<String, String> { HashMap::new() }
+    }
+
+    #[test]
+    fn your_party_is_asked_for_until_riot_answers() {
+        let l = Live {
+            back: Arc::new(Off),
+            view: Mutex::default(),
+            st: Mutex::default(),
+            ranks: Mutex::new(pool(0)),
+            stats: Mutex::new(pool(0)),
+            fill: Mutex::default(),
+            friends: Mutex::default(),
+        };
+        let duo = HashMap::from(["me", "duo"].map(|i| (i.to_string(), "p".to_string())));
+        // fails, then answers; asking a third time would panic
+        let api = fake::Fake { parties: Mutex::new(vec![Ok(duo.clone()), err("busy")]), ..Default::default() };
+        let later = || lock(&l.st).parties_at = 0.0;
+        l.refresh_parties(&api);
+        assert!(lock(&l.st).my_party.is_none() && lock(&l.st).parties.is_empty());
+        l.refresh_parties(&api); // too soon to ask again
+        assert_eq!(lock(&api.parties).len(), 1);
+        later();
+        l.refresh_parties(&api);
+        assert_eq!(lock(&l.st).parties, duo);
+        later();
+        l.refresh_parties(&api);
+        assert_eq!(lock(&l.st).parties, duo);
+        // being alone is an answer too
+        lock(&l.st).new_match();
+        let solo = HashMap::from([("me".to_string(), "q".to_string())]);
+        lock(&api.parties).push(Ok(solo.clone()));
+        l.refresh_parties(&api);
+        later();
+        l.refresh_parties(&api);
+        assert_eq!(lock(&l.st).my_party, Some(solo));
     }
 }

@@ -15,21 +15,22 @@ pub const GAME_EXE: &str = "VALORANT-Win64-Shipping.exe";
 pub struct Err {
     pub msg: String,
     pub status: u16,
+    pub retry: u64, // seconds the server asked us to wait
 }
 pub type R<T> = Result<T, Err>;
 
 pub fn err<T>(msg: impl Into<String>) -> R<T> {
-    Err(Err { msg: msg.into(), status: 0 })
+    Err(Err { msg: msg.into(), status: 0, retry: 0 })
 }
 
 impl From<std::io::Error> for Err {
     fn from(e: std::io::Error) -> Self {
-        Err { msg: e.to_string(), status: 0 }
+        Err { msg: e.to_string(), status: 0, retry: 0 }
     }
 }
 impl From<serde_json::Error> for Err {
     fn from(e: serde_json::Error) -> Self {
-        Err { msg: format!("couldn't read that data: {e}"), status: 0 }
+        Err { msg: format!("couldn't read that data: {e}"), status: 0, retry: 0 }
     }
 }
 
@@ -143,8 +144,9 @@ pub fn request(method: &str, url: &str, headers: &[(String, String)], body: Opti
     };
     match res {
         Ok(r) => Ok(r),
-        Err(ureq::Error::Status(code, _)) => {
-            Err(Err { msg: format!("The server answered HTTP {code}."), status: code })
+        Err(ureq::Error::Status(code, r)) => {
+            let retry = r.header("Retry-After").and_then(|s| s.parse().ok()).unwrap_or(0);
+            Err(Err { msg: format!("The server answered HTTP {code}."), status: code, retry })
         }
         Err(ureq::Error::Transport(t)) => {
             let host = url.split('/').nth(2).unwrap_or(url);

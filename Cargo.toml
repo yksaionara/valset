@@ -1,6 +1,6 @@
 [package]
 name = "valset"
-version = "0.7.0-beta"
+version = "0.8.0-beta"
 edition = "2021"
 description = "valset - VALORANT tracker and settings saver"
 build = "build.rs"

@@ -7,6 +7,7 @@ use crate::live::*;
 use crate::people::{self, Person};
 use crate::saves::{self, Listing, Snap, CATEGORIES};
 use crate::tables;
+use crate::tray::Score;
 use crate::updater::{self, Release};
 use crate::util::*;
 use serde_json::{json, Value};
@@ -36,11 +37,12 @@ const HOTKEYS: [(bool, bool, bool, u32, &str); 6] = [
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Tab {
     Live,
+    You,
     Players,
     Saves,
     Options,
 }
-pub const TABS: [Tab; 4] = [Tab::Live, Tab::Players, Tab::Saves, Tab::Options];
+pub const TABS: [Tab; 5] = [Tab::Live, Tab::You, Tab::Players, Tab::Saves, Tab::Options];
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Act {
@@ -123,9 +125,9 @@ pub struct Ui {
     pub hotkey: Hotkey,
     pub prefs: Value,
     pub tab: Tab,
-    pub scroll: [i32; 4],
+    pub scroll: [i32; 5],
     pub max_scroll: i32,
-    pub sel: [usize; 4],
+    pub sel: [usize; 5],
     pub follow: bool, // the highlighted row moved: scroll to it on the next draw
     pub pick: Option<String>,
     pub hits: Vec<Hit>,
@@ -149,7 +151,7 @@ pub struct Ui {
 
 fn load_prefs() -> Value {
     let mut p = json!({
-        "v": 5, "show_skins": true, "animations": true, "auto_update": true, "hotkey_enabled": true, "splash": true,
+        "v": 5, "show_skins": true, "animations": true, "auto_update": true, "hotkey_enabled": true, "splash": true, "tray": true,
         "hotkey": {"ctrl": true, "alt": false, "shift": true, "vk": 0x44, "label": "Ctrl+Shift+D"},
     });
     let saved: Option<Value> =
@@ -182,9 +184,9 @@ impl Ui {
             hotkey: Hotkey::default(),
             prefs: load_prefs(),
             tab: Tab::Live,
-            scroll: [0; 4],
+            scroll: [0; 5],
             max_scroll: 0,
-            sel: [0; 4],
+            sel: [0; 5],
             follow: false,
             pick: None,
             hits: vec![],
@@ -240,6 +242,19 @@ impl Ui {
     }
     pub fn hotkey_label(&self) -> &str {
         self.prefs["hotkey"]["label"].as_str().unwrap_or("?")
+    }
+
+    /// What the icon next to the clock should show. None: no icon.
+    pub fn tray_score(&self) -> Option<Score> {
+        if !self.flag("tray") {
+            return None;
+        }
+        let s = self.view.session.as_ref();
+        let rank = s.and_then(|s| s.rank.as_ref()).filter(|r| r.tier > 2).map(|r| format!("\n{}, {} RR", r.name, r.rr)).unwrap_or_default();
+        Some(match s.filter(|s| !s.games.is_empty()) {
+            Some(s) => Score { rr: s.rr, tip: format!("valset: {} won, {} lost, {:+} RR{rank}", s.w, s.l, s.rr.unwrap_or(0)) },
+            None => Score { rr: None, tip: format!("valset: no ranked games tonight{rank}") },
+        })
     }
 
     // ---- background work
@@ -356,7 +371,7 @@ impl Ui {
     }
     pub fn rows(&self) -> usize {
         match self.tab {
-            Tab::Live => 0,
+            Tab::Live | Tab::You => 0,
             Tab::Players => self.shown_people().len(),
             Tab::Saves => self.save_rows().len() + 1, // the first row is "save my settings"
             Tab::Options => OPTIONS.len(),
@@ -505,7 +520,7 @@ impl Ui {
 
     fn open(&mut self) {
         match self.tab {
-            Tab::Live => {}
+            Tab::Live | Tab::You => {}
             Tab::Players => self.act(Act::Note),
             Tab::Options => (OPTIONS[self.sel[self.ti()]].run)(self),
             Tab::Saves => {
@@ -626,11 +641,11 @@ impl Ui {
         }
         let t = self.ti();
         let k = if let Key::Char(c) = k { Key::Char(c.to_ascii_lowercase()) } else { k };
-        let turn = |by: usize| TABS[(t + by) % 4];
+        let turn = |by: usize| TABS[(t + by) % TABS.len()];
         match k {
-            Key::Char(c @ '1'..='4') => return self.go(TABS[c as usize - '1' as usize]),
+            Key::Char(c @ '1'..='5') => return self.go(TABS[c as usize - '1' as usize]),
             Key::Tab | Key::Right => return self.go(turn(1)),
-            Key::BackTab | Key::Left => return self.go(turn(3)),
+            Key::BackTab | Key::Left => return self.go(turn(TABS.len() - 1)),
             Key::Char('q') => return self.quit = true,
             Key::Char(']') => return self.act(Act::Skip),
             _ => {}
@@ -728,9 +743,10 @@ fn toggle(ui: &mut Ui, k: &str) {
     let v = !ui.flag(k);
     ui.set_pref(k, json!(v));
 }
-pub const OPTIONS: [OptionRow; 7] = [
+pub const OPTIONS: [OptionRow; 8] = [
     OptionRow { name: "Animations", about: "Smooth movement everywhere", flag: "animations", run: |ui| toggle(ui, "animations") },
     OptionRow { name: "Gun skins", about: "Show everyone's Vandal and Phantom", flag: "show_skins", run: |ui| toggle(ui, "show_skins") },
+    OptionRow { name: "Tray score", about: "Tonight's RR next to the clock while valset is open", flag: "tray", run: |ui| toggle(ui, "tray") },
     OptionRow { name: "Startup animation", about: "Plays when valset opens, any key skips it", flag: "splash", run: |ui| toggle(ui, "splash") },
     OptionRow { name: "Dodge hotkey", about: "Press it twice in agent select to leave the match", flag: "hotkey_enabled", run: |ui| {
         toggle(ui, "hotkey_enabled");
