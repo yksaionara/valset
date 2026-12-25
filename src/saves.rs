@@ -477,7 +477,7 @@ pub fn export(x: &Snap, file: &Path) -> R<()> {
             if p.is_dir() { walk(&p, out) } else { out.push(p) }
         }
     }
-    let bad = |e: zip::result::ZipError| Err { msg: format!("Couldn't write the zip: {e}"), status: 0 };
+    let bad = |e: zip::result::ZipError| Err { msg: format!("Couldn't write the zip: {e}"), status: 0, retry: 0 };
     let mut z = zip::ZipWriter::new(std::fs::File::create(file)?);
     let mut files = vec![];
     walk(&x.path, &mut files);

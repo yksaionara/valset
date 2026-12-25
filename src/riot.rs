@@ -5,7 +5,7 @@ use crate::util::*;
 use base64::{engine::general_purpose as b64, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -267,10 +267,15 @@ pub fn cached_match(mid: &str) -> Option<Match> {
     (d.v == MATCH_FORMAT).then_some(d)
 }
 
-/// Drop cached matches nobody's recent history will point at any more.
+/// Everyone's kills, deaths and headshots this act: one small file per player.
+pub fn act_cache() -> PathBuf {
+    if is_demo() { app_dir().join("acts") } else { cache_dir().join("acts") }
+}
+
+/// Drop cached matches and players nobody has needed for a while.
 pub fn prune_match_cache() {
     let limit = Duration::from_secs(21 * 86400);
-    for f in std::fs::read_dir(match_cache()).into_iter().flatten().flatten() {
+    for f in [match_cache(), act_cache()].iter().flat_map(std::fs::read_dir).flatten().flatten() {
         let old = f.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > limit);
         if old && f.path().extension().is_some_and(|e| e == "json") {
             let _ = std::fs::remove_file(f.path());
@@ -341,9 +346,55 @@ pub trait Api: Send + Sync {
     fn loadouts(&self, cur: &Current) -> R<HashMap<String, Skins>>;
     fn names(&self, ids: &[String]) -> R<HashMap<String, String>>;
     fn mmr(&self, id: &str) -> R<Option<Mmr>>;
-    fn history(&self, id: &str, n: usize) -> R<Vec<Hist>>;
+    /// ranked games, newest first
+    fn history(&self, id: &str, from: usize, n: usize) -> R<Vec<Hist>>;
+    /// games of any mode, newest first
+    fn played(&self, id: &str, n: usize) -> R<Vec<Hist>>;
+    /// when this act began
+    fn act_start(&self) -> R<i64>;
     fn rr_updates(&self) -> R<HashMap<String, RrMove>>;
     fn details(&self, mid: &str) -> R<Option<Arc<Match>>>;
+    /// The same two for background work: they give up at once when Riot says to wait.
+    fn more(&self, id: &str, from: usize, n: usize) -> R<Vec<Hist>> {
+        self.history(id, from, n)
+    }
+    /// `keep`: also save it on disk.
+    fn glance(&self, mid: &str, _keep: bool) -> R<Option<Arc<Match>>> {
+        self.details(mid)
+    }
+    /// Is this match here already?
+    fn has(&self, _mid: &str) -> bool {
+        true
+    }
+    /// Can a list, or else a match, that isn't urgent be asked for now?
+    fn room(&self, _list: bool) -> bool {
+        true
+    }
+}
+
+/// Riot limits history lists (30 a minute) and match downloads (about 70, then a pause) separately.
+struct Budget {
+    window: f64,
+    spare: usize, // what background work may use in that time; the rest is for what's needed now
+    sent: VecDeque<f64>,
+    until: f64, // Riot said to wait until then
+}
+static LISTS: Mutex<Budget> = Mutex::new(Budget::new(65.0, 20));
+static MATCHES: Mutex<Budget> = Mutex::new(Budget::new(125.0, 55));
+
+impl Budget {
+    const fn new(window: f64, spare: usize) -> Budget {
+        Budget { window, spare, sent: VecDeque::new(), until: 0.0 }
+    }
+    fn room(&mut self, now: f64) -> bool {
+        while self.sent.front().is_some_and(|t| now - t > self.window) {
+            self.sent.pop_front();
+        }
+        now >= self.until && self.sent.len() < self.spare
+    }
+    fn limited(&mut self, now: f64, wait: u64) {
+        self.until = self.until.max(now + wait.clamp(2, 125) as f64);
+    }
 }
 
 pub trait Backend: Send + Sync {
@@ -411,6 +462,65 @@ impl RealApi {
         }
         Ok(None)
     }
+    /// For history and match details. When Riot says to wait, `patient` waits that long and tries
+    /// again.
+    fn paced(&self, budget: &Mutex<Budget>, url: &str, patient: bool) -> R<Option<Vec<u8>>> {
+        for _ in 0..if patient { 3 } else { 1 } {
+            while patient {
+                let left = lock(budget).until - now();
+                if left <= 0.0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs_f64(left.min(1.0)));
+            }
+            lock(budget).sent.push_back(now());
+            match http_bytes("GET", url, &self.h, None) {
+                Ok(v) => return Ok(Some(v)),
+                Err(e) if e.status == 429 => lock(budget).limited(now(), e.retry),
+                Err(e) if matches!(e.status, 400 | 401 | 403) => {
+                    return err(format!("Riot refused the request (HTTP {}). Restart the Riot Client.", e.status))
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+    fn list(&self, id: &str, from: usize, n: usize, more: &str, patient: bool) -> R<Vec<Hist>> {
+        let url = format!("{}/match-history/v1/history/{id}?startIndex={from}&endIndex={}{more}", self.pd, from + n);
+        let v = self.paced(&LISTS, &url, patient)?.and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
+        let Some(h) = v["History"].as_array() else { return err("Couldn't read the match history.") };
+        let one = |h: &Value| Some(Hist { mid: text(h, "MatchID")?, start: h["GameStartTime"].as_i64().unwrap_or(0) });
+        Ok(h.iter().filter_map(one).collect())
+    }
+    fn fetch(&self, mid: &str, keep: bool, patient: bool) -> R<Option<Arc<Match>>> {
+        if let Some((_, d)) = lock(&self.details).iter().find(|(k, _)| k == mid) {
+            return Ok(Some(d.clone()));
+        }
+        let d = match cached_match(mid) {
+            Some(d) => d,
+            None => {
+                let Some(b) = self.paced(&MATCHES, &format!("{}/match-details/v1/matches/{mid}", self.pd), patient)? else {
+                    return Ok(None);
+                };
+                let Ok(raw) = serde_json::from_slice::<RawMatch>(&b) else { return Ok(None) };
+                let d = compact(raw);
+                if !keep {
+                    return Ok(Some(Arc::new(d)));
+                }
+                if let Ok(j) = serde_json::to_vec(&d) {
+                    let _ = write_atomic(&match_cache().join(format!("{mid}.json")), &j);
+                }
+                d
+            }
+        };
+        let d = Arc::new(d);
+        let mut c = lock(&self.details);
+        if c.len() >= 40 {
+            c.remove(0); // keep memory flat; the disk has the rest
+        }
+        c.push((mid.to_string(), d.clone()));
+        Ok(Some(d))
+    }
     fn get(&self, url: String) -> R<Value> {
         Ok(self.bytes("GET", &url, None)?.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null))
     }
@@ -439,15 +549,18 @@ impl RealApi {
 
 pub struct Acts {
     now: String,
+    start: i64,
     old: HashSet<String>, // from before Ascendant existed
 }
 
 fn find_acts(content: &Value) -> Option<Acts> {
     let all = || content["Seasons"].as_array().into_iter().flatten();
-    let now = all().find(|x| x["IsActive"] == true && x["Type"] == "act").and_then(|x| text(x, "ID"))?;
+    let act = all().find(|x| x["IsActive"] == true && x["Type"] == "act")?;
+    let now = text(act, "ID")?;
+    let start = chrono::DateTime::parse_from_rfc3339(act["StartTime"].as_str()?).ok()?.timestamp_millis();
     // Ascendant arrived in June 2022
     let old = all().filter(|x| x["StartTime"].as_str().is_some_and(|s| s < "2022-06-15")).filter_map(|x| text(x, "ID")).collect();
-    Some(Acts { now, old })
+    Some(Acts { now, start, old })
 }
 
 /// match id -> what it did to your rank, from Riot's list of your last ranked matches.
@@ -481,6 +594,13 @@ fn read_mmr(v: &Value, acts: &Acts) -> Mmr {
     // only the first tier of a rank has shields; if Riot doesn't say how many are left, assume both
     let shields = if tier > 2 && tier % 3 == 0 { v["DerankProtectedGamesRemaining"].as_i64().unwrap_or(2) } else { 0 };
     Mmr { tier, rr, peak: peak.max(tier), wins: n("NumberOfWinsWithPlacements"), games: n("NumberOfGames"), shields }
+}
+
+/// Everyone in your party, you included, even when you're alone. An error when Riot didn't say.
+fn read_party(v: &Value, pid: &str) -> R<HashMap<String, String>> {
+    let Some(list) = v["Members"].as_array() else { return err("Couldn't read your party.") };
+    let m: HashMap<_, _> = list.iter().filter_map(|m| Some((text(m, "Subject")?, pid.to_string()))).collect();
+    if m.is_empty() { err("Couldn't read your party.") } else { Ok(m) }
 }
 
 fn rows(list: &Value, team: Option<&str>) -> Vec<Row> {
@@ -529,11 +649,10 @@ impl Api for RealApi {
     /// Everyone in your party, friends or not. It stays together through the match.
     fn my_party(&self) -> R<HashMap<String, String>> {
         let me = self.get(format!("{}/parties/v1/players/{}", self.glz, self.s.puuid))?;
-        let Some(pid) = text(&me, "CurrentPartyID") else { return Ok(HashMap::new()) };
+        // everyone signed in to the game has a party, even alone: no answer means the request failed
+        let Some(pid) = text(&me, "CurrentPartyID") else { return err("Couldn't read your party.") };
         let p = self.get(format!("{}/parties/v1/parties/{pid}", self.glz))?;
-        let m: HashMap<_, _> =
-            p["Members"].as_array().into_iter().flatten().filter_map(|m| Some((text(m, "Subject")?, pid.clone()))).collect();
-        Ok(if m.len() > 1 { m } else { HashMap::new() })
+        read_party(&p, &pid)
     }
 
     fn in_agent_select(&self) -> bool {
@@ -582,10 +701,17 @@ impl Api for RealApi {
     }
 
     /// Ranked games only, newest first.
-    fn history(&self, id: &str, n: usize) -> R<Vec<Hist>> {
-        let v = self.get(format!("{}/match-history/v1/history/{id}?startIndex=0&endIndex={n}&queue={RANKED}", self.pd))?;
-        let one = |h: &Value| Some(Hist { mid: text(h, "MatchID")?, start: h["GameStartTime"].as_i64().unwrap_or(0) });
-        Ok(v["History"].as_array().into_iter().flatten().filter_map(one).collect())
+    fn history(&self, id: &str, from: usize, n: usize) -> R<Vec<Hist>> {
+        self.list(id, from, n, &format!("&queue={RANKED}"), true)
+    }
+    fn more(&self, id: &str, from: usize, n: usize) -> R<Vec<Hist>> {
+        self.list(id, from, n, &format!("&queue={RANKED}"), false)
+    }
+    fn played(&self, id: &str, n: usize) -> R<Vec<Hist>> {
+        self.list(id, 0, n, "", true)
+    }
+    fn act_start(&self) -> R<i64> {
+        Ok(self.acts()?.start)
     }
 
     fn rr_updates(&self) -> R<HashMap<String, RrMove>> {
@@ -599,30 +725,16 @@ impl Api for RealApi {
     /// Finished matches never change, so they're kept on disk: players you've already seen
     /// load instantly.
     fn details(&self, mid: &str) -> R<Option<Arc<Match>>> {
-        if let Some((_, d)) = lock(&self.details).iter().find(|(k, _)| k == mid) {
-            return Ok(Some(d.clone()));
-        }
-        let d = match cached_match(mid) {
-            Some(d) => d,
-            None => {
-                let Some(b) = self.bytes("GET", &format!("{}/match-details/v1/matches/{mid}", self.pd), None)? else {
-                    return Ok(None);
-                };
-                let Ok(raw) = serde_json::from_slice::<RawMatch>(&b) else { return Ok(None) };
-                let d = compact(raw);
-                if let Ok(j) = serde_json::to_vec(&d) {
-                    let _ = write_atomic(&match_cache().join(format!("{mid}.json")), &j);
-                }
-                d
-            }
-        };
-        let d = Arc::new(d);
-        let mut c = lock(&self.details);
-        if c.len() >= 40 {
-            c.remove(0); // keep memory flat; the disk has the rest
-        }
-        c.push((mid.to_string(), d.clone()));
-        Ok(Some(d))
+        self.fetch(mid, true, true)
+    }
+    fn glance(&self, mid: &str, keep: bool) -> R<Option<Arc<Match>>> {
+        self.fetch(mid, keep, false)
+    }
+    fn has(&self, mid: &str) -> bool {
+        lock(&self.details).iter().any(|(k, _)| k == mid) || match_cache().join(format!("{mid}.json")).exists()
+    }
+    fn room(&self, list: bool) -> bool {
+        lock(if list { &LISTS } else { &MATCHES }).room(now())
     }
 }
 
@@ -630,6 +742,46 @@ impl Api for RealApi {
 pub fn warm_up() {
     tables();
     prune_match_cache();
+}
+
+/// Riot, for tests: finished matches, and one answer after another about your party.
+#[cfg(test)]
+pub mod fake {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct Fake {
+        pub s: Session,
+        pub matches: HashMap<String, Match>,
+        pub parties: Mutex<Vec<R<HashMap<String, String>>>>, // the last one is next
+        pub ranked: HashMap<String, Vec<Hist>>,
+        pub any: HashMap<String, Vec<Hist>>,
+        pub act: i64,
+        pub asked: Mutex<Vec<String>>,
+        pub full: std::sync::atomic::AtomicBool,
+    }
+    impl Api for Fake {
+        fn session(&self) -> &Session { &self.s }
+        fn current(&self) -> R<Option<Current>> { Ok(None) }
+        fn my_party(&self) -> R<HashMap<String, String>> { lock(&self.parties).pop().expect("asked once too often") }
+        fn in_agent_select(&self) -> bool { false }
+        fn dodge(&self) -> R<()> { Ok(()) }
+        fn loadouts(&self, _: &Current) -> R<HashMap<String, Skins>> { Ok(HashMap::new()) }
+        fn names(&self, _: &[String]) -> R<HashMap<String, String>> { Ok(HashMap::new()) }
+        fn mmr(&self, _: &str) -> R<Option<Mmr>> { Ok(None) }
+        fn history(&self, id: &str, from: usize, n: usize) -> R<Vec<Hist>> {
+            Ok(self.ranked.get(id).into_iter().flatten().skip(from).take(n).cloned().collect())
+        }
+        fn played(&self, id: &str, n: usize) -> R<Vec<Hist>> { Ok(self.any.get(id).into_iter().flatten().take(n).cloned().collect()) }
+        fn act_start(&self) -> R<i64> { Ok(self.act) }
+        fn has(&self, _: &str) -> bool { false }
+        fn room(&self, _: bool) -> bool { !self.full.load(std::sync::atomic::Ordering::Relaxed) }
+        fn rr_updates(&self) -> R<HashMap<String, RrMove>> { Ok(HashMap::new()) }
+        fn details(&self, mid: &str) -> R<Option<Arc<Match>>> {
+            lock(&self.asked).push(mid.into());
+            Ok(self.matches.get(mid).cloned().map(Arc::new))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -652,6 +804,23 @@ mod tests {
         })
     }
 
+    #[test]
+    fn background_work_leaves_room() {
+        let mut b = Budget::new(125.0, 50);
+        b.sent.extend((0..50).map(|i| i as f64));
+        assert!(!b.room(100.0));
+        assert!(b.room(126.5)); // the oldest no longer count
+        b.limited(200.0, 39);
+        assert!(!b.room(238.0) && b.room(365.0));
+    }
+    #[test]
+    fn being_alone_is_not_a_failure() {
+        let duo = read_party(&json!({"Members": [{"Subject": "a"}, {"Subject": "b"}]}), "p").unwrap();
+        assert_eq!((duo.len(), duo["b"].as_str()), (2, "p"));
+        assert_eq!(read_party(&json!({"Members": [{"Subject": "a"}]}), "p").unwrap().len(), 1);
+        assert!(read_party(&json!({"Members": []}), "p").is_err());
+        assert!(read_party(&Value::Null, "p").is_err());
+    }
     #[test]
     fn spots_a_rank_up() {
         let m = read_moves(&json!({"Matches": [

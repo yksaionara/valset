@@ -5,11 +5,13 @@
 A live VALORANT match tracker plus a settings saver, in one small window made to be read at a glance mid-game: plain type, one colour for what matters, and nothing you don't read. You only need the Riot Client open.
 
 - **Ranked only:** the board, tonight's score, recent games and met players all come from competitive matches. Other modes are skipped.
-- **Live match:** rank, RR, peak rank, win rate, K/D, HS%, recent form, parties (duo / trio / stacks) and skins for all ten players. It fills in by itself when you hit agent select.
+- **Live match:** rank, RR, peak rank, win rate, K/D, HS%, recent form, parties (duo / trio / stacks) and Vandal and Phantom skins for all ten players, without clicking anyone. It fills in by itself when you hit agent select.
 - **Rank-up and derank games:** a mark on anyone, on either team, whose rank could change in this very match.
 - **Player hints:** win and loss streaks, possible smurfs, possible win traders, players off their main agent, and a rough team edge.
 - **Players you've met:** valset remembers who was in your matches. Tag someone *good* or *avoid*, write a note, and it shows up (with a warning for *avoid*) the next time you're in a game together.
 - **Your session:** tonight's ranked wins, losses and RR, your rank progress, and a recap card after every match. When a match ranks you up, you climb the rank list.
+- **You:** how many games the next rank is away, whether your RR is climbing, your best hours, who you win with, and which agent to pick (in agent select too).
+- **Tray score:** tonight's RR next to the clock.
 - **Dodge:** a button in agent select, plus a hotkey that works from inside the game.
 - **Settings saves:** save and load your settings per Riot account, without opening, closing and reopening the game. Before a load it shows exactly what would change.
 - **Updates itself** from this repo's releases. It asks before installing.
@@ -42,16 +44,18 @@ The window has one size, picked so all ten players and one player's details fit 
 
 ### Reading the board
 
-Your team is on top, the enemy team under it. Every row has the player's agent, name, rank, RR, K/D, headshot %, win % and whether they won or lost their last 3 ranked games, newest first. Blue numbers are good, grey ones are bad. Your own name is blue.
+Your team is on top, the enemy team under it. Every row has the player's agent, name, rank, RR, K/D, headshot %, win %, whether they won or lost their last 3 ranked games (newest first), and their Vandal and Phantom. Default guns are grey.
 
-The bottom of the window shows everything about one player: rank progress, last matches, their Vandal and Phantom skins (default ones aren't shown), and buttons to write a note or mark them. That's you until you **click a player**. **Hover** anything for a short explanation. Messages show on the bottom line, so they never cover anything.
+K/D, headshot % and win % are for their **whole act** (or their last 10 ranked games, if they've played fewer this act). Riot has no act total for K/D and headshots, so valset adds up their games one by one: the last 3 first, then everyone's last 10, then the rest. Riot limits how fast that can go, so a lobby of players you've never met can take 20 minutes or more. Hover a number to see how many games it's from. Players you've met before load faster. Blue numbers are good, grey ones are bad. Your own name is blue.
 
-Next to the RR, two marks show who has something at stake in this match:
+The bottom of the window shows everything about one player: rank progress, last matches, how many of their last 10 they won, the names of their skins, and buttons to write a note or mark them. That's you until you **click a player**. **Hover** anything for a short explanation. Messages show on the bottom line, so they never cover anything.
+
+Next to the RR, two arrows show who has something at stake in this match:
 
 | Mark | It means |
 | --- | --- |
-| `▲ RANK UP` | At 80 RR or more: a win could rank them up |
-| `▼ DERANK` | At 0 RR with no rank shield left: a loss drops them a rank |
+| `▲` | At 80 RR or more: a win could rank them up |
+| `▼` | At 0 RR with no rank shield left: a loss drops them a rank |
 
 Someone at 0 RR in the first tier of a rank (Gold 1, Platinum 1 and so on) can have shields that save them from dropping. valset reads how many are left, and only shows the mark when there are none. Win and loss sizes vary, so *rank up* is a good guess rather than a promise.
 
@@ -60,7 +64,7 @@ Labels on a player:
 | Label | It means |
 | --- | --- |
 | `AVOID` / `GOOD` | You marked them that way |
-| `WIN TRADER?` | Lost at least 2 of their last 3 while dying 10 or more times more than they killed |
+| `WIN TRADER?` | Died 10 or more times more than they killed in at least 2 losses out of their last 3 games, or 4 out of their last 10 |
 | `SMURF?` | A low account level for how they play |
 | `DUO` / `TRIO` / `5-STACK` | Queued together with the players on the same line at the left edge |
 | `MET BEFORE` | They've been in one of your matches |
@@ -73,11 +77,11 @@ Only as many labels as fit are shown, the most important first.
 
 ### Keys
 
-The four tabs are **Live**, **Players**, **Saves** and **Options**. Everything works with the mouse.
+The five tabs are **Live**, **You**, **Players**, **Saves** and **Options**. Everything works with the mouse.
 
 | Key | Does |
 | --- | --- |
-| `1` `2` `3` `4` / `Tab` | Live · Players · Saves · Options |
+| `1` `2` `3` `4` `5` / `Tab` | Live · You · Players · Saves · Options |
 | `↑` `↓` | Pick a player or a row |
 | `Enter` | Save, load, change or open the highlighted row |
 | `N` | Write a note on the picked player |
@@ -94,21 +98,37 @@ The four tabs are **Live**, **Players**, **Saves** and **Options**. Everything w
 
 In the menus, Live shows your rank among the ones around it, how far the next one is, your last ranked match, and tonight's games with the RR each one gave. "Tonight" is your run of ranked games with no break longer than 2½ hours. The top bar keeps tonight's score on every screen.
 
+### You
+
+**You** (`2`) adds up your last 100 ranked games:
+
+- **Next rank:** about how many games it takes at your win rate and RR per game, with a lucky and an unlucky guess. It's a forecast, not a promise.
+- **RR health:** what you gain and lose per game, and the win rate you need to climb.
+- **Best hours, who you win with, your agents:** win rates with the number of games behind them. Under 8 games shows a dash.
+
+In agent select, your agents show where the enemy team will be. Agents your teammates have aren't suggested.
+
+valset writes your games down in `profiles\games-<account>.json`. Riot only shares the RR of your newest games, so the forecast gets better as you play.
+
+### Tray score
+
+While valset is open, an icon next to the clock shows tonight's RR: blue when you're up, light when you're down. Hover for the full score, click to bring valset back. Windows may put it behind the **^** arrow; drag it out to keep it in view. Turn it off in **Options**.
+
 ### Notes and tags
 
 Pick a player and press **N** to write a note, or click **Good** or **WinTrader/avoid** to mark them. The next time they're in your match it shows on their row, and an *avoid* tag also pops up a warning, in agent select too, so you still have time to dodge.
 
-**Players** (`2`) lists everyone you've met, tagged players first. Your notes stay on this PC in `profiles\players.json`, next to your saves. Players who hide their name show as their agent; valset never shows or stores the name they hid.
+**Players** (`3`) lists everyone you've met, tagged players first. Your notes stay on this PC in `profiles\players.json`, next to your saves. Players who hide their name show as their agent; valset never shows or stores the name they hid.
 
 ### Staying out of your game's way
 
-valset is a native Windows program written in Rust. It draws its own window without a browser or the GPU, and only when something changes or moves (the animations run at up to 60 frames a second while the game is open, and you can turn them off in **Options**). In the menus it asks the Riot Client on your PC whether a match has started, so it doesn't use the internet at all until agent select. Once a match has loaded it only checks now and then for the match ending, and reads the ranks again every 3 minutes in case Riot was late with someone's last game. Finished matches and pictures are kept on disk, so players and agents you've already seen load instantly.
+valset is a native Windows program written in Rust. It draws its own window without a browser or the GPU, and only when something changes or moves (the animations run at up to 60 frames a second while the game is open, and you can turn them off in **Options**). In the menus it asks the Riot Client on your PC whether a match has started, so it doesn't use the internet at all until agent select. Once a match has loaded it adds up everyone's act in the background, checks now and then for the match ending, and reads the ranks again every 3 minutes in case Riot was late with someone's last game. Finished matches, everyone's act totals and pictures are kept on disk, so players and agents you've already seen load instantly.
 
 ### Parties
 
-Players joined by a line at the left edge queued together. **Your own party is exact:** it comes straight from Riot's party service, whether or not your duo is on your friends list. Friends in other parties come live from the Riot Client. For everyone else, valset checks their last few competitive games: Riot's match details record who was in whose party, so two players who queued together last time and are on the same team now are almost certainly queuing together again. Being random teammates before doesn't count.
+Players joined by a line at the left edge queued together. **Your own party is exact:** it comes straight from Riot's party service, whether or not your duo is on your friends list, and nobody else is ever added to it. Friends in other parties come live from the Riot Client. For everyone else, valset looks through their last 25 games of any mode, the way Valorant Tracker does: Riot's match details record who was in whose party, so two players who queued together recently and are on the same team now are almost always queuing together again. Riot doesn't tell anyone who strangers are queued with until the match ends, so every tracker has to work it out from past games. Being random teammates before doesn't count.
 
-The only stack it can't see is one queuing together for the first time in a while. Those players show no line.
+The only stack it can't see is one that hasn't queued together in its last 25 games. Those players show no line.
 
 ### Dodging
 
@@ -118,13 +138,13 @@ Dodging gets Riot's normal penalty: **you lose RR in competitive and get a queue
 
 ### Updates
 
-valset checks this repo's [releases](https://github.com/yksaionara/valset/releases) when it starts (at most every 6 hours, one small request to GitHub). When a newer one is out, **update** shows at the top. Go to **Options** (`4`), click **Update**. It downloads the new `valset.exe`, checks it against the SHA-256 checksum GitHub lists for it, swaps it in and restarts. Your saves and options are untouched. If anything fails, the old exe stays as it was.
+valset checks this repo's [releases](https://github.com/yksaionara/valset/releases) when it starts (at most every 6 hours, one small request to GitHub). When a newer one is out, **update** shows at the top. Go to **Options** (`5`), click **Update**. It downloads the new `valset.exe`, checks it against the SHA-256 checksum GitHub lists for it, swaps it in and restarts. Your saves and options are untouched. If anything fails, the old exe stays as it was.
 
 Nothing installs until you say so. Turn the start-up check off with **Check for updates** in Options.
 
 ### Settings
 
-**Save:** go to **Saves** (`3`), click **+ Save my settings**, type a name (or just press Enter).
+**Save:** go to **Saves** (`4`), click **+ Save my settings**, type a name (or just press Enter).
 
 **Load:** close VALORANT, pick a save and click **Load**. valset lists each part (sensitivity, crosshair, keybinds, audio, general, video) with how many settings would change, and ticks just the parts that differ. Click a part to change that, then confirm. Your current settings are backed up first, and **U** undoes the load (the backup is kept for your last load only).
 
@@ -136,6 +156,7 @@ Nothing installs until you say so. Turn the start-up check off with **Check for 
 
 ```
 valset demo                    the window on a simulated match (] skips ahead)
+valset demo match              the same, but it opens on a match and waits for ]
 valset status                  who's signed in
 valset save main               save this account's settings
 valset list                    your saves

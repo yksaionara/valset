@@ -156,11 +156,6 @@ impl Canvas {
     pub fn clipped(&self) -> Rect {
         self.clip.get()
     }
-    /// Clip to `r` inside the current clip.
-    pub fn clip_more(&self, r: Rect) {
-        let (x0, y0, x1, y1) = self.visible(r);
-        self.clip(rect(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0)));
-    }
 
     /// The part of `r` that's visible, as x0, y0, x1, y1.
     fn visible(&self, r: Rect) -> (i32, i32, i32, i32) {

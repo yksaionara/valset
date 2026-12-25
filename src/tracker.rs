@@ -5,10 +5,13 @@ use crate::tables::Tables;
 use crate::util::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-const RECENT: usize = 3; // recent comp games looked at per player
-// possible win trader: lost at least TRADE_GAMES of those while dying TRADE_DIFF or more times over their kills
+pub const FORM: usize = 3; // the newest games: shown as W and L
+pub const RECENT: usize = 10; // ranked games loaded for everyone before the rest of the act
+// possible win trader: died TRADE_DIFF or more times over their kills in this many losses, out of
+// their last FORM games or out of all RECENT
 const TRADE_DIFF: i64 = 10;
-const TRADE_GAMES: usize = 2;
+const TRADE_FORM: usize = 2;
+const TRADE_RECENT: usize = 4;
 const SESSION_GAP_H: f64 = 2.5; // games further apart than this start a new session
 
 pub fn queue_name(q: &str) -> &str {
@@ -102,19 +105,39 @@ pub struct Recent {
     pub main: Option<String>,
 }
 
-/// K/D, HS%, results and who they queued with, from a player's last few competitive games.
-pub fn recent_stats(api: &dyn Api, id: &str, t: &Tables) -> R<Recent> {
-    let mut out = Recent::default();
-    for h in api.history(id, RECENT)? {
+/// Everything they did in their ranked games this act, as far as it's been loaded.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Tally {
+    pub games: usize,
+    pub total: usize,
+    pub done: bool,
+    pub k: i64,
+    pub d: i64,
+    pub head: i64,
+    pub hits: i64,
+}
+impl Tally {
+    pub fn add(&mut self, [k, d, head, hits]: [i64; 4]) {
+        self.games += 1;
+        (self.k, self.d, self.head, self.hits) = (self.k + k, self.d + d, self.head + head, self.hits + hits);
+    }
+}
+
+/// K/D, HS%, results and who they queued with, from these competitive games (newest first).
+pub fn recent_stats(api: &dyn Api, id: &str, hist: &[Hist], t: &Tables) -> R<Recent> {
+    let (mut games, mut mates) = (vec![], HashSet::new());
+    for h in hist {
         let Some(d) = api.details(&h.mid)? else { continue };
         let Some(g) = player_game(&d, &h.mid, id, t) else { continue };
-        out.games.push(g);
+        games.push(g);
         // match details list every player's party, so this is who they actually queued with
-        let party = d.players.iter().find(|p| p.subject == id).and_then(|p| p.party_id.clone());
-        if let Some(pid) = party.filter(|p| !p.is_empty()) {
-            out.mates.extend(d.players.iter().filter(|p| p.party_id.as_ref() == Some(&pid) && p.subject != id).map(|p| p.subject.clone()));
-        }
+        mates.extend(party(&d, id));
     }
+    Ok(recent(games, mates))
+}
+
+pub fn recent(games: Vec<Game>, mates: HashSet<String>) -> Recent {
+    let mut out = Recent { games, mates, ..Default::default() };
     let (k, dd): (i64, i64) = out.games.iter().fold((0, 0), |s, g| (s.0 + g.k, s.1 + g.d));
     if k + dd > 0 {
         out.kd = Some(k as f64 / dd.max(1) as f64);
@@ -123,9 +146,17 @@ pub fn recent_stats(api: &dyn Api, id: &str, t: &Tables) -> R<Recent> {
     if !hs.is_empty() {
         out.hs = Some((hs.iter().sum::<i64>() as f64 / hs.len() as f64).round() as i64);
     }
+    // the agent they play more than half the time
     let count = |a: &str| out.games.iter().filter(|g| g.agent == a).count();
-    out.main = out.games.iter().map(|g| g.agent.clone()).find(|a| a != "?" && count(a) >= 2);
-    Ok(out)
+    out.main = out.games.iter().map(|g| g.agent.clone()).find(|a| a != "?" && count(a) >= 2 && count(a) * 2 > out.games.len());
+    out
+}
+
+/// Everyone who queued together with this player in a finished match.
+pub fn party(d: &Match, id: &str) -> Vec<String> {
+    let pid = d.players.iter().find(|p| p.subject == id).and_then(|p| p.party_id.as_ref()).filter(|p| !p.is_empty());
+    let with = |p: &&MatchPlayer| pid.is_some() && p.party_id.as_ref() == pid && p.subject != id;
+    d.players.iter().filter(with).map(|p| p.subject.clone()).collect()
 }
 
 /// What's known about a player so far. Ranks arrive first, the slower stats after.
@@ -133,6 +164,20 @@ pub fn recent_stats(api: &dyn Api, id: &str, t: &Tables) -> R<Recent> {
 pub struct Prof {
     pub mmr: Option<Option<Mmr>>,
     pub stats: Option<Recent>,
+    pub mates: HashSet<String>, // queued with them lately, in any mode
+    pub act: Option<Tally>,
+}
+impl Prof {
+    pub fn take(&mut self, n: crate::fill::News) {
+        use crate::fill::News::*;
+        match n {
+            Mates(m) => self.mates.extend(m),
+            // a download that failed never leaves fewer games than before
+            Stats(s) if self.stats.as_ref().is_none_or(|old| s.games.len() >= old.games.len()) => self.stats = Some(s),
+            Stats(_) => {}
+            Act(a) => self.act = Some(a),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -180,6 +225,7 @@ pub struct Skin {
     pub weapon: &'static str,
     pub name: String,
     pub icon: Option<String>,
+    pub plain: bool, // the gun everyone starts with
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -201,6 +247,7 @@ pub struct Player {
     pub games: i64,
     pub kd: Option<f64>,
     pub hs: Option<i64>,
+    pub act: Option<Tally>, // what K/D and HS% come from; None: the games in `recent`
     pub recent: Vec<Game>,
     pub main: Option<String>,
     pub party: Option<(usize, usize)>, // number on this board, size
@@ -226,10 +273,11 @@ pub struct Board {
 }
 
 /// puuid -> (group, size). Teammates are linked when the Riot Client reports them in the same
-/// party now, or when they were in the same party in one of their last few games.
-pub fn find_groups(ps: &[Row], parties: &HashMap<String, String>, cache: &HashMap<String, Prof>) -> HashMap<String, (usize, usize)> {
+/// party now, or when they were in the same party in one of their last 25 games. `mine` is
+/// your party's id once Riot has listed everyone in it: nobody else can be linked to it.
+pub fn find_groups(ps: &[Row], parties: &HashMap<String, String>, mine: Option<&str>, cache: &HashMap<String, Prof>) -> HashMap<String, (usize, usize)> {
     let mut root: Vec<usize> = (0..ps.len()).collect();
-    let queued = |a: &str, b: &str| cache.get(a).and_then(|p| p.stats.as_ref()).is_some_and(|s| s.mates.contains(b));
+    let queued = |a: &str, b: &str| cache.get(a).is_some_and(|p| p.mates.contains(b) || p.stats.as_ref().is_some_and(|s| s.mates.contains(b)));
     for i in 0..ps.len() {
         for j in i + 1..ps.len() {
             let (a, b) = (&ps[i], &ps[j]);
@@ -238,6 +286,7 @@ pub fn find_groups(ps: &[Row], parties: &HashMap<String, String>, cache: &HashMa
             }
             let linked = match (parties.get(&a.puuid), parties.get(&b.puuid)) {
                 (Some(x), Some(y)) => x == y, // the client knows both: trust it over old games
+                (Some(x), None) | (None, Some(x)) if Some(x.as_str()) == mine => false,
                 _ => queued(&a.puuid, &b.puuid) || queued(&b.puuid, &a.puuid),
             };
             if linked {
@@ -257,30 +306,52 @@ pub fn find_groups(ps: &[Row], parties: &HashMap<String, String>, cache: &HashMa
     out
 }
 
+/// The picture of a gun without a skin.
+pub fn plain_gun(weapon: &str) -> Option<String> {
+    let id = SHOWN_WEAPONS.iter().find(|w| w.0 == weapon)?.1;
+    Some(format!("https://media.valorant-api.com/weapons/{id}/displayicon.png"))
+}
+
+/// Both guns, always: someone without a skin, or whose loadout Riot hasn't sent, gets the plain gun.
 fn skin_list(s: &Skins, t: &Tables) -> Vec<Skin> {
     let one = |(weapon, id): &(&'static str, &str)| {
-        let item = s.get(*id).and_then(|k| t.skins.get(k))?;
-        let default = item.name.starts_with("Standard") || item.name == "Melee" || item.name == "Random Favorite Skin";
-        (!default).then(|| Skin { weapon, name: item.name.clone(), icon: item.icon.clone() })
+        let item = s.get(*id).and_then(|k| t.skins.get(k));
+        let plain = |name: String| Skin {
+            weapon,
+            name,
+            icon: plain_gun(weapon),
+            plain: true,
+        };
+        match item {
+            Some(i) if i.name == "Random Favorite Skin" => plain(format!("{weapon}: a random favorite")),
+            Some(i) if i.name.starts_with("Standard") => plain(format!("Default {weapon}")),
+            Some(i) if i.icon.is_some() => Skin { weapon, name: i.name.clone(), icon: i.icon.clone(), plain: false },
+            Some(i) => plain(i.name.clone()),
+            None if s.contains_key(*id) => plain(format!("{weapon}: a skin valset doesn't know yet")),
+            None if s.is_empty() => plain(format!("{weapon}: skin not known yet")),
+            None => plain(format!("Default {weapon}")),
+        }
     };
-    SHOWN_WEAPONS.iter().filter_map(one).collect()
+    SHOWN_WEAPONS.iter().map(one).collect()
 }
 
 fn flags(p: &Player, t: &Tables) -> Vec<Flag> {
     let mut out = vec![];
-    let wins = p.recent.iter().filter(|g| g.won).count();
-    if p.recent.len() >= 3 && wins == p.recent.len() {
-        out.push(Flag::Hot(wins));
-    } else if p.recent.len() >= 3 && wins == 0 {
-        out.push(Flag::Cold(p.recent.len()));
+    let form = &p.recent[..p.recent.len().min(FORM)];
+    let wins = form.iter().filter(|g| g.won).count();
+    if form.len() == FORM && wins == FORM {
+        out.push(Flag::Hot(FORM));
+    } else if form.len() == FORM && wins == 0 {
+        out.push(Flag::Cold(FORM));
     }
     let tier = p.rank.as_ref().map_or(0, |r| r.tier);
     let sharp = p.kd.unwrap_or(0.0) >= 1.5 && p.hs.unwrap_or(0) >= 30;
     if p.level.is_some_and(|l| l > 0 && (l <= 50 && tier >= 18 || l <= 60 && sharp)) {
         out.push(Flag::Smurf);
     }
-    let thrown: Vec<i64> = p.recent.iter().filter(|g| !g.won && g.d - g.k >= TRADE_DIFF).map(|g| g.d - g.k).collect();
-    if thrown.len() >= TRADE_GAMES {
+    let bad = |v: &[Game]| v.iter().filter(|g| !g.won && g.d - g.k >= TRADE_DIFF).map(|g| g.d - g.k).collect::<Vec<i64>>();
+    let thrown = bad(&p.recent);
+    if thrown.len() >= TRADE_RECENT || bad(form).len() >= TRADE_FORM {
         out.push(Flag::Trader { worst: *thrown.iter().max().unwrap(), games: thrown.len() });
     }
     if let (Some(m), Some(a)) = (&p.main, &p.agent) {
@@ -328,12 +399,13 @@ pub struct Snap<'a> {
     pub cur: &'a Current,
     pub names: &'a HashMap<String, String>,
     pub parties: &'a HashMap<String, String>,
+    pub mine: Option<&'a str>, // your party's id, once Riot has said who's in it
     pub loadouts: &'a HashMap<String, Skins>,
     pub cache: &'a HashMap<String, Prof>,
 }
 
 pub fn board(s: &Snap, t: &Tables, memo: impl Fn(&str) -> Memo) -> Board {
-    let groups = find_groups(&s.cur.players, s.parties, s.cache);
+    let groups = find_groups(&s.cur.players, s.parties, s.mine, s.cache);
     let my_team = s.cur.players.iter().find(|p| p.puuid == s.me).map(|p| p.team.clone());
     let mut names: Vec<&String> = s.cur.players.iter().map(|p| &p.team).collect();
     names.sort_by_key(|n| (Some(*n) != my_team.as_ref(), *n));
@@ -348,7 +420,11 @@ pub fn board(s: &Snap, t: &Tables, memo: impl Fn(&str) -> Memo) -> Board {
             let m = prof.mmr.clone().flatten();
             let agent = t.agent(&p.agent);
             let hidden = p.incognito && !me;
-            let st = prof.stats.clone().unwrap_or_default();
+            let mut st = prof.stats.clone().unwrap_or_default();
+            if let Some(a) = prof.act.filter(|a| a.k + a.d > 0) {
+                st.kd = Some(a.k as f64 / a.d.max(1) as f64);
+                st.hs = pct(a.head, a.hits).or(st.hs);
+            }
             let mut row = Player {
                 puuid: p.puuid.clone(),
                 me,
@@ -371,10 +447,11 @@ pub fn board(s: &Snap, t: &Tables, memo: impl Fn(&str) -> Memo) -> Board {
                 games: m.as_ref().map_or(0, |m| m.games),
                 kd: st.kd,
                 hs: st.hs,
+                act: prof.act.filter(|a| a.k + a.d > 0),
                 recent: st.games,
                 main: st.main,
                 party: groups.get(&p.puuid).copied(),
-                skins: s.loadouts.get(&p.puuid).map(|x| skin_list(x, t)).unwrap_or_default(),
+                skins: s.loadouts.get(&p.puuid).map_or_else(|| skin_list(&Skins::new(), t), |x| skin_list(x, t)),
                 memo: if me { Memo::default() } else { memo(&p.puuid) },
                 flags: vec![],
             };
@@ -450,7 +527,7 @@ impl Tonight {
 /// `names` holds the players whose names you were allowed to see.
 pub fn session(api: &dyn Api, names: &HashMap<String, String>, t: &Tables) -> R<Tonight> {
     let me = &api.session().puuid;
-    let hist = api.history(me, 15)?;
+    let hist = api.history(me, 0, 15)?;
     let rr = if hist.is_empty() { HashMap::new() } else { api.rr_updates()? };
     let mut out = Tonight { newest: hist.first().map(|h| h.mid.clone()), ..Default::default() };
     let mut prev = now_ms() as f64;
@@ -508,12 +585,12 @@ mod tests {
     }
     fn mates(ids: &[&str]) -> Prof {
         let stats = Recent { mates: ids.iter().map(|s| s.to_string()).collect(), ..Default::default() };
-        Prof { mmr: None, stats: Some(stats) }
+        Prof { stats: Some(stats), ..Default::default() }
     }
     fn player(games: Vec<Game>, level: i64, tier: i64, kd: f64, hs: i64) -> Player {
         let cur = Current { phase: Phase::Game, mid: "m".into(), map_id: "".into(), queue: "".into(), players: vec![row("a", "x")] };
         let e = HashMap::new();
-        let s = Snap { me: "me", cur: &cur, names: &HashMap::new(), parties: &e, loadouts: &HashMap::new(), cache: &HashMap::new() };
+        let s = Snap { me: "me", cur: &cur, names: &HashMap::new(), parties: &e, mine: None, loadouts: &HashMap::new(), cache: &HashMap::new() };
         let t = Tables::default();
         let mut p = board(&s, &t, |_| Memo::default()).teams[0].players[0].clone();
         (p.recent, p.level, p.kd, p.hs, p.rank) = (games, Some(level), Some(kd), Some(hs), Some(rank(&t, tier, 0)));
@@ -527,12 +604,45 @@ mod tests {
     fn groups_link_old_parties_but_trust_live_ones() {
         let ps = [row("a", "1"), row("b", "1"), row("c", "1"), row("d", "2")];
         let cache = HashMap::from([("a".to_string(), mates(&["b", "d"]))]);
-        let g = find_groups(&ps, &HashMap::new(), &cache);
+        let g = find_groups(&ps, &HashMap::new(), None, &cache);
         assert_eq!(g["a"], g["b"]);
         assert_eq!(g["a"].1, 2);
         assert!(!g.contains_key("c") && !g.contains_key("d")); // never across teams
         let live = HashMap::from([("a".to_string(), "p1".to_string()), ("b".to_string(), "p2".to_string())]);
-        assert!(find_groups(&ps, &live, &cache).is_empty());
+        assert!(find_groups(&ps, &live, None, &cache).is_empty());
+    }
+
+    #[test]
+    fn an_old_duo_never_joins_your_real_party() {
+        // "old" used to queue with both of you, and with "x"
+        let ps = [row("me", "1"), row("duo", "1"), row("old", "1"), row("x", "1")];
+        let cache = HashMap::from([("old".to_string(), mates(&["me", "duo", "x"]))]);
+        let party = |ids: &[&str]| ids.iter().map(|i| (i.to_string(), "p".to_string())).collect::<HashMap<_, _>>();
+        let g = find_groups(&ps, &party(&["me", "duo"]), Some("p"), &cache);
+        assert_eq!((g["me"], g["me"].1), (g["duo"], 2));
+        assert_eq!((g["old"], g["old"].1), (g["x"], 2));
+        // alone tonight
+        let g = find_groups(&ps, &party(&["me"]), Some("p"), &cache);
+        assert!(!g.contains_key("me") && g["old"].1 == 3);
+        // Riot hasn't answered: old games are all there is
+        assert_eq!(find_groups(&ps, &party(&["me"]), None, &cache)["me"].1, 4);
+    }
+
+    #[test]
+    fn a_duo_from_ten_games_ago_still_counts() {
+        let seat = |id: &str, party: &str| MatchPlayer { subject: id.into(), party_id: Some(party.into()), ..Default::default() };
+        // "a" queued with "b" only in the oldest game, and just met "c" in every one
+        let games = (0..RECENT).map(|i| {
+            let players = vec![seat("a", "p"), seat("b", if i == RECENT - 1 { "p" } else { "q" }), seat("c", "r")];
+            (i.to_string(), Match { players, ..Default::default() })
+        });
+        let api = fake::Fake { matches: games.collect(), ..Default::default() };
+        let hist: Vec<Hist> = (0..RECENT).map(|i| Hist { mid: i.to_string(), start: 0 }).collect();
+        let s = recent_stats(&api, "a", &hist, &Tables::default()).unwrap();
+        assert_eq!(s.mates, HashSet::from(["b".to_string()]));
+        let cache = HashMap::from([("a".to_string(), Prof { stats: Some(s), ..Default::default() })]);
+        let g = find_groups(&[row("a", "1"), row("b", "1"), row("c", "1")], &HashMap::new(), None, &cache);
+        assert_eq!((g["a"], g.len()), (g["b"], 2));
     }
 
     #[test]
@@ -542,9 +652,31 @@ mod tests {
         assert_eq!(flags(&win, &t), [Flag::Hot(3)]);
         let throw = player(vec![game(false, 4, 17), game(true, 9, 9), game(false, 5, 18)], 200, 14, 0.4, 20);
         assert_eq!(flags(&throw, &t), [Flag::Trader { worst: 13, games: 2 }]);
+        // two bad losses a while ago are just bad games; four in ten aren't
+        let spread = |bad: usize| (0..10).map(|i| if i % 2 == 1 && i / 2 < bad { game(false, 4, 16) } else { game(true, 15, 14) }).collect();
+        assert!(flags(&player(spread(2), 200, 14, 0.8, 20), &t).is_empty());
+        assert_eq!(flags(&player(spread(4), 200, 14, 0.6, 20), &t), [Flag::Trader { worst: 12, games: 4 }]);
+        // a streak is about the last three, however many games are known
+        let mut long = vec![game(true, 20, 10); 3];
+        long.extend(vec![game(false, 14, 15); 7]);
+        assert_eq!(flags(&player(long, 200, 14, 1.0, 20), &t), [Flag::Hot(3)]);
         assert_eq!(flags(&player(vec![], 23, 19, 1.0, 20), &t), [Flag::Smurf]);
         assert_eq!(flags(&player(vec![], 58, 12, 1.6, 31), &t), [Flag::Smurf]);
         assert!(flags(&player(vec![], 58, 19, 1.0, 20), &t).is_empty());
+    }
+
+    #[test]
+    fn everyone_shows_both_guns() {
+        let item = |n: &str| crate::tables::Item { name: n.into(), icon: Some("pic".into()) };
+        let t = Tables { skins: HashMap::from([("r".into(), item("Ruin Vandal")), ("s".into(), item("Standard Phantom"))]), ..Default::default() };
+        let [(_, v), (_, p)] = SHOWN_WEAPONS;
+        let show = |s: &[(&str, &str)]| {
+            let s: Skins = s.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+            skin_list(&s, &t).into_iter().map(|x| (x.name, x.plain, x.icon.is_some())).collect::<Vec<_>>()
+        };
+        assert_eq!(show(&[(v, "r"), (p, "s")]), [("Ruin Vandal".into(), false, true), ("Default Phantom".into(), true, true)]);
+        assert_eq!(show(&[(v, "brand new")]).len(), 2);
+        assert!(show(&[]).iter().all(|x| x.1 && x.2) && show(&[]).len() == 2); // nothing from Riot yet
     }
 
     #[test]

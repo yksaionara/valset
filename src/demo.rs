@@ -83,6 +83,7 @@ struct World {
     skins: HashMap<String, Skins>,
     my_tier: i64,
     my_rr: i64,
+    hold: bool, // stay on each part until it's skipped
 }
 
 pub struct Demo {
@@ -149,6 +150,7 @@ impl World {
             skins: HashMap::new(),
             my_tier: 13,
             my_rr: 86,
+            hold: false,
         };
         for id in POOL.iter().map(|p| p.0).chain([ME]) {
             let mut s = Skins::new();
@@ -163,7 +165,9 @@ impl World {
         }
         let fill = |n: usize| (0..n).map(|i| (format!("filler-{i}"), if i < 4 { "Blue" } else { "Red" }));
         for p in POOL.iter() {
-            for (i, res) in p.7.chars().enumerate() {
+            // the form everyone sees, then older games that K/D and the rest come from
+            let older: String = (3..34).map(|_| if rnd() < 0.35 + (p.5 - 0.7) * 0.3 { 'W' } else { 'L' }).collect();
+            for (i, res) in p.7.chars().chain(older.chars()).enumerate() {
                 // the trio's games are the same three matches
                 let trio = p.9 == "trio";
                 let mid = if trio { format!("past-trio-{i}") } else { format!("past-{}-{i}", p.0) };
@@ -180,6 +184,26 @@ impl World {
                 }
                 w.history.entry(p.0.into()).or_default().push(Hist { mid, start });
             }
+        }
+        // two months of your own ranked games, already on disk like they'd be for real
+        for i in 0..64usize {
+            let (hour, name) = ([13, 16, 19, 20, 22, 1][i % 6], ["Omen", "Jett", "Omen", "Clove", "Jett"][i % 5]);
+            let friend = [Some("Kiwi#duo"), None, Some("mochi#cat"), None, Some("Kiwi#duo"), None, None][i % 7];
+            let day = chrono::Local::now().date_naive() - chrono::Days::new(i as u64 + 2);
+            let at = day.and_hms_opt(hour, 10, 0).and_then(|d| d.and_local_timezone(chrono::Local).earliest());
+            let start = at.map_or(0, |d| d.timestamp_millis());
+            let odds = 0.5 + if hour == 19 || hour == 20 { 0.12 } else if hour == 1 { -0.2 } else { 0.0 }
+                + if name == "Omen" { 0.1 } else { -0.07 } + if friend == Some("Kiwi#duo") { 0.1 } else { 0.0 };
+            let won = rnd() < odds;
+            let mut seats = vec![(ME.to_string(), "Blue", agent(t, name, &[]), PARTY.to_string(), if name == "Jett" { 0.9 } else { 1.15 }, 22)];
+            seats.extend(friend.map(|f| (f.to_string(), "Blue", agent(t, "Sage", &[]), PARTY.to_string(), 1.1, 23)));
+            seats.extend(fill(9).skip(friend.is_some() as usize).map(|(id, tm)| (id.clone(), tm, agent(t, "", &[]), id, 0.0, 0)));
+            let mid = format!("mine-{i}");
+            if let Ok(j) = serde_json::to_vec(&finished(&w.map_url(t), start, &seats, won)) {
+                let _ = write_atomic(&match_cache().join(format!("{mid}.json")), &j);
+            }
+            let rr = if won { between(17.0, 24.0) } else { -between(14.0, 21.0) } as i64;
+            w.rr.insert(mid, RrMove { rr, before: 13, after: 13 });
         }
         for (i, (won, rr)) in [(true, 21), (false, -17), (true, 18)].into_iter().enumerate() {
             let (mid, start) = (format!("tonight-{i}"), now_ms() - (40 + 45 * i as i64) * 60_000);
@@ -199,7 +223,7 @@ impl World {
     }
 
     fn advance(&mut self, t: &Tables, force: bool) {
-        if now() < self.until && !force {
+        if (self.hold || now() < self.until) && !force {
             return;
         }
         self.since = now();
@@ -274,6 +298,13 @@ impl Demo {
             people::toggle_tag(p.0, tag);
         }
         Demo { w: Arc::new(Mutex::new(w)) }
+    }
+    /// Go straight to a match and stay there, to look around in peace.
+    pub fn hold(&self) {
+        let mut w = lock(&self.w);
+        w.hold = true;
+        w.advance(&tables(), true);
+        w.advance(&tables(), true);
     }
     pub fn skip(&self) {
         lock(&self.w).advance(&tables(), true);
@@ -369,14 +400,20 @@ impl Api for DemoApi {
             None => Mmr { tier: my_tier, rr: my_rr, peak: my_tier.max(15), wins: 22, games: 41, shields: 0 },
         }))
     }
-    fn history(&self, id: &str, n: usize) -> R<Vec<Hist>> {
-        Ok(lock(&self.w).history.get(id).map(|h| h.iter().take(n).cloned().collect()).unwrap_or_default())
+    fn history(&self, id: &str, from: usize, n: usize) -> R<Vec<Hist>> {
+        Ok(lock(&self.w).history.get(id).map(|h| h.iter().skip(from).take(n).cloned().collect()).unwrap_or_default())
+    }
+    fn played(&self, id: &str, n: usize) -> R<Vec<Hist>> {
+        self.history(id, 0, n)
+    }
+    fn act_start(&self) -> R<i64> {
+        Ok(0)
     }
     fn rr_updates(&self) -> R<HashMap<String, RrMove>> {
         Ok(lock(&self.w).rr.clone())
     }
     fn details(&self, mid: &str) -> R<Option<Arc<Match>>> {
-        lag();
+        std::thread::sleep(Duration::from_secs_f64(between(0.03, 0.15)));
         Ok(lock(&self.w).details.get(mid).cloned())
     }
 }
@@ -387,7 +424,7 @@ fn copy_dir(from: &Path, to: &Path) {
         let (p, dest) = (e.path(), to.join(e.file_name()));
         if p.is_dir() {
             copy_dir(&p, &dest);
-        } else if !e.file_name().to_string_lossy().starts_with("players.") {
+        } else if !e.file_name().to_string_lossy().starts_with("players.") && !e.file_name().to_string_lossy().starts_with("games-") {
             let _ = std::fs::copy(&p, dest);
         }
     }
