@@ -29,7 +29,7 @@ fn result_word(g: &Game) -> &'static str {
     if !g.counts() { "draw" } else if g.won { "won" } else { "lost" }
 }
 fn result_col(g: &Game) -> Col {
-    if g.counts() && g.won { BLUE } else { DIM }
+    if g.counts() && g.won { pal().blue } else { pal().dim }
 }
 fn times(n: usize) -> String {
     match n { 1 => "once".into(), 2 => "twice".into(), n => format!("{n} times") }
@@ -60,10 +60,10 @@ impl Stat {
 fn stats(p: &Player) -> [Stat; 3] {
     let stat = |name, value: Option<f64>, good: f64, bad: f64, sure: bool| {
         let col = match value {
-            None => DARK,
-            Some(v) if sure && v >= good => BLUE,
-            Some(v) if sure && v < bad => DIM,
-            _ => TEXT,
+            None => pal().dark,
+            Some(v) if sure && v >= good => pal().blue,
+            Some(v) if sure && v < bad => pal().dim,
+            _ => pal().text,
         };
         Stat { name, value, col }
     };
@@ -103,7 +103,7 @@ fn tags(p: &Player) -> Vec<Tag> {
             Flag::Trader { worst, games } => {
                 v.push(Tag::loud("WIN TRADER?", format!("Might be losing on purpose: died up to {worst} more than they killed, in {games} losses")))
             }
-            Flag::Smurf => v.push(Tag::loud("SMURF?", "Plays very well for a new account")),
+            Flag::Smurf(why) => v.push(Tag::loud("SMURF?", format!("Looks like a new account playing above it: {why}"))),
             _ => {}
         }
     }
@@ -178,8 +178,8 @@ impl Ui {
     }
     fn face(&mut self, url: Option<&String>, r: Rect) {
         if !self.pic(url, r, Fit::Cover, 1.0) {
-            self.cv.fill(r, LINE);
-            self.cv.text("?", r, self.d(12.0), Text, DARK, Center);
+            self.cv.fill(r, pal().line);
+            self.cv.text("?", r, self.d(12.0), Text, pal().dark, Center);
         }
     }
     /// Text at x; returns where the next thing goes.
@@ -199,9 +199,9 @@ impl Ui {
     fn button(&mut self, r: Rect, label: &str, c: Col, on: bool, act: Act, tip: &str) {
         let hover = self.anim.glide_if(("button", label, r.x), self.hot(r), 24.0);
         let on = self.anim.glide_if(("buttonon", label, r.x), on, 18.0);
-        let bg = mix(mix(PAGE, c, 0.22 * hover), mix(c, 0xffffff, 0.3 * hover), on);
+        let bg = mix(mix(pal().page, c, 0.22 * hover), mix(c, 0xffffff, 0.3 * hover), on);
         self.cv.fill(r, bg);
-        self.cv.text(label, r, self.d(13.0), Text, mix(c, PAGE, on), Center);
+        self.cv.text(label, r, self.d(13.0), Text, mix(c, pal().page, on), Center);
         self.hit(r, act, tip);
     }
     /// Buttons in a row from x, their words lined up with everything above. Returns the end.
@@ -216,7 +216,7 @@ impl Ui {
     }
     /// Buttons along the bottom of a list.
     fn button_bar(&mut self, a: Rect, all: &[(&str, Col, bool, Act, &str)]) {
-        self.cv.fill(rect(a.x, a.y, a.w, 1), LINE);
+        self.cv.fill(rect(a.x, a.y, a.w, 1), pal().line);
         self.buttons(a.x + self.d(M), a.y + (a.h - self.d(26.0)) / 2, all);
     }
     fn tag_w(&self, t: &Tag) -> i32 {
@@ -224,9 +224,9 @@ impl Ui {
     }
     fn tag(&mut self, r: Rect, t: &Tag, act: Act) {
         if t.loud {
-            self.cv.fill(r, TEXT);
+            self.cv.fill(r, pal().text);
         }
-        self.cv.text(&t.label, r, self.d(11.0), Text, if t.loud { PAGE } else { BLUE }, Center);
+        self.cv.text(&t.label, r, self.d(11.0), Text, if t.loud { pal().page } else { pal().blue }, Center);
         self.hit(r, act, t.tip.clone());
     }
     /// As many labels as fit in `w`, on the middle of the line.
@@ -244,11 +244,11 @@ impl Ui {
     fn draw_brink(&mut self, r: Rect, b: Brink) {
         let up = b == Brink::Up;
         let c = if up {
-            self.cv.fill(r, BLUE);
-            PAGE
+            self.cv.fill(r, pal().blue);
+            pal().page
         } else {
-            self.cv.outline(r, self.d(1.0).max(1), TEXT);
-            TEXT
+            self.cv.outline(r, self.d(1.0).max(1), pal().text);
+            pal().text
         };
         let (label, t) = (if up { "RANK UP" } else { "DERANK" }, self.d(8.0));
         let w = self.cv.width(label, self.d(11.0), Bold);
@@ -260,7 +260,7 @@ impl Ui {
     fn waiting(&mut self, r: Rect, n: usize) {
         let k = 0.5 + 0.5 * ((self.anim.wave(1.1) - n as f32 * 0.09) * TAU).sin();
         let (w, h) = (self.d(14.0).min(r.w), self.d(8.0));
-        self.cv.fill(rect(r.x, r.y + (r.h - h) / 2, w, h), mix(LINE, DARK, k));
+        self.cv.fill(rect(r.x, r.y + (r.h - h) / 2, w, h), mix(pal().line, pal().dark, k));
     }
     /// Twenty blocks that fill up to `to`.
     fn blocks(&mut self, key: &str, r: Rect, to: f32) {
@@ -268,7 +268,7 @@ impl Ui {
         let gap = self.d(3.0);
         for i in 0..20 {
             let (x0, x1) = (r.x + (r.w + gap) * i / 20, r.x + (r.w + gap) * (i + 1) / 20 - gap);
-            self.cv.fill(rect(x0, r.y, x1 - x0, r.h), mix(0x2a2c2f, BLUE, (f - i as f32).clamp(0.0, 1.0)));
+            self.cv.fill(rect(x0, r.y, x1 - x0, r.h), mix(pal().track, pal().blue, (f - i as f32).clamp(0.0, 1.0)));
         }
     }
     /// Text over as many lines as it needs. Returns the y under it.
@@ -299,7 +299,7 @@ impl Ui {
         self.cv.resize(w, h);
         self.cv.unclip();
         self.hits.clear();
-        self.cv.fill(rect(0, 0, w, h), PAGE);
+        self.cv.fill(rect(0, 0, w, h), pal().page);
         let mut opening = 1.0;
         if let Some(at) = self.splash {
             let t = (self.anim.t - at) as f32;
@@ -329,7 +329,7 @@ impl Ui {
             (Tab::Options, _) => self.draw_options(body),
         }
         self.cv.clip(body);
-        self.cv.tint(body, PAGE, 1.0 - p);
+        self.cv.tint(body, pal().page, 1.0 - p);
         self.draw_armed(body);
         self.cv.unclip();
         self.draw_header(w, head);
@@ -337,7 +337,7 @@ impl Ui {
         self.draw_dialog(w, h);
         if opening < 1.0 {
             self.anim.busy = true;
-            self.cv.tint(rect(0, 0, w, h), PAGE, 1.0 - opening);
+            self.cv.tint(rect(0, 0, w, h), pal().page, 1.0 - opening);
         }
         self.hover = self.hit_at(self.mouse.0, self.mouse.1);
         self.draw_tip(w, h);
@@ -362,11 +362,11 @@ impl Ui {
         let on = boxes[self.ti()];
         let bx = self.anim.glide("tabx", on.x as f32, 24.0).round() as i32;
         let bw = self.anim.glide("tabw", on.w as f32, 24.0).round() as i32;
-        self.cv.fill(rect(bx, y, bw, th), BLUE);
+        self.cv.fill(rect(bx, y, bw, th), pal().blue);
         for (i, t) in TABS.into_iter().enumerate() {
             let k = self.anim.glide_if(("tabon", i), self.tab == t, 24.0);
             let hover = self.anim.glide_if(("tabhot", i), self.hot(boxes[i]), 20.0);
-            self.cv.text(names[i].0, boxes[i], size, Text, mix(mix(DIM, TEXT, hover), PAGE, k), Center);
+            self.cv.text(names[i].0, boxes[i], size, Text, mix(mix(pal().dim, pal().text, hover), pal().page, k), Center);
             self.hit(boxes[i], Act::Go(t), names[i].1);
         }
 
@@ -379,7 +379,7 @@ impl Ui {
             let t = format!("{}-{} {shown:+}", s.w, s.l);
             let tw = self.cv.width(&t, size, Text);
             e -= tw;
-            self.cv.text(&t, rect(e, 0, tw + 2, h), size, Text, TEXT, Left);
+            self.cv.text(&t, rect(e, 0, tw + 2, h), size, Text, pal().text, Left);
             self.hit(rect(e, 0, tw, h), Act::None, format!("Ranked tonight: {} won, {} lost, {rr:+} RR", s.w, s.l));
             e -= self.d(18.0);
         }
@@ -389,28 +389,35 @@ impl Ui {
                 let (a, z) = (format!("{v:.0}%"), " to win");
                 let (aw, zw) = (self.cv.width(&a, size, Bold), self.cv.width(z, size, Text));
                 e -= aw + zw;
-                self.cv.text(&a, rect(e, 0, aw + 2, h), size, Bold, BLUE, Left);
-                self.cv.text(z, rect(e + aw, 0, zw + 2, h), size, Text, TEXT, Left);
+                self.cv.text(&a, rect(e, 0, aw + 2, h), size, Bold, pal().blue, Left);
+                self.cv.text(z, rect(e + aw, 0, zw + 2, h), size, Text, pal().text, Left);
                 self.hit(rect(e, 0, aw + zw, h), Act::None, "Your team's chance: a rough guess from ranks, K/D and win rates");
                 e -= self.d(18.0);
             }
-            let map = b.map.to_lowercase();
+            let side = match b.attack { Some(true) => ", attack first", Some(false) => ", defense first", None => "" };
+            let map = format!("{}{side}", b.map.to_lowercase());
             let mw = self.cv.width(&map, size, Text);
             if e - mw > x {
                 e -= mw;
-                self.cv.text(&map, rect(e, 0, mw + 2, h), size, Text, TEXT, Left);
+                self.cv.text(&map, rect(e, 0, mw + 2, h), size, Text, pal().text, Left);
                 e -= self.d(18.0);
             }
         }
+        let up = match (&self.update, &self.release) {
+            (Update::Downloading(p), Some(r)) => Some((format!("updating {:.0}%", p * 100.0), format!("Downloading {}", r.tag))),
+            (Update::Done, _) => Some(("restarting".into(), "The new version opens by itself".into())),
+            (_, Some(r)) => Some(("update".into(), format!("{} didn't install. Click to try again", r.tag))),
+            _ => None,
+        };
         let mut side: Vec<(&str, Col, Act, String)> = vec![];
         if self.view.connected == Some(false) {
-            side.push(("offline", TEXT, Act::Go(Tab::Live), self.view.message.clone()));
+            side.push(("offline", pal().text, Act::Go(Tab::Live), self.view.message.clone()));
         }
-        if let Some(r) = &self.release {
-            side.push(("update", BLUE, Act::Go(Tab::Options), format!("{} is out", r.tag)));
+        if let Some((label, tip)) = &up {
+            side.push((label.as_str(), pal().blue, Act::Update, tip.clone()));
         }
         if self.demo.is_some() {
-            side.push(("skip", BLUE, Act::Skip, "Demo: jump ahead (])".into()));
+            side.push(("skip", pal().blue, Act::Skip, "Demo: jump ahead (])".into()));
         }
         for (label, c, act, tip) in side {
             let bw = self.button_w(label);
@@ -424,13 +431,13 @@ impl Ui {
 
     /// The bottom line of the window: what just happened, so a message never covers anything.
     fn draw_status(&mut self, r: Rect) {
-        self.cv.fill(rect(r.x, r.y, r.w, 1), LINE);
+        self.cv.fill(rect(r.x, r.y, r.w, 1), pal().line);
         let (size, tr) = (self.d(12.0), rect(r.x + self.d(M), r.y, r.w - 2 * self.d(M), r.h));
         if let Some(b) = self.busy {
             let lw = r.w / 4;
             let x = (self.anim.wave(1.0) * (r.w + lw) as f32) as i32 - lw;
-            self.cv.fill(rect(x, r.y, lw, self.d(2.0)), BLUE);
-            return self.cv.text(&format!("{}...", b.to_lowercase()), tr, size, Text, BLUE, Left);
+            self.cv.fill(rect(x, r.y, lw, self.d(2.0)), pal().blue);
+            return self.cv.text(&format!("{}...", b.to_lowercase()), tr, size, Text, pal().blue, Left);
         }
         let Some((k, t, _)) = self.toast.clone() else {
             let t = match self.view.board.as_ref().filter(|_| self.tab == Tab::Live) {
@@ -442,16 +449,16 @@ impl Ui {
                 },
                 None => format!("valset {VERSION}"),
             };
-            return self.cv.text(&t, tr, size, Text, DARK, Left);
+            return self.cv.text(&t, tr, size, Text, pal().dark, Left);
         };
-        let c = if matches!(k, Kind::Ok | Kind::Info) { BLUE } else { TEXT };
+        let c = if matches!(k, Kind::Ok | Kind::Info) { pal().blue } else { pal().text };
         // the block runs in from the left
         let p = ease_out(self.anim.enter(("toast", &t), 0.0, 0.3));
         let band = rect(r.x, r.y, (r.w as f32 * p) as i32, r.h);
         self.cv.fill(band, c);
         self.cv.clip(band);
         let t = if k == Kind::Avoid { format!("AVOID: {t}") } else { t };
-        self.cv.text(&t, tr, size, Bold, PAGE, Left);
+        self.cv.text(&t, tr, size, Bold, pal().page, Left);
         self.cv.unclip();
         self.hit(r, Act::None, if self.cv.width(&t, size, Bold) > tr.w { t } else { String::new() });
     }
@@ -468,9 +475,9 @@ impl Ui {
         let below = self.mouse.1 + self.d(20.0);
         let y = if below + bh > h { (self.mouse.1 - bh - self.d(6.0)).max(0) } else { below };
         let r = rect(x, y, bw, bh);
-        self.cv.fill(r, 0x1d1f21);
-        self.cv.outline(r, 1, EDGE);
-        self.cv.text(&t, rect(r.x + self.d(9.0), r.y, bw - self.d(16.0), bh), size, Text, TEXT, Left);
+        self.cv.fill(r, pal().well);
+        self.cv.outline(r, 1, pal().edge);
+        self.cv.text(&t, rect(r.x + self.d(9.0), r.y, bw - self.d(16.0), bh), size, Text, pal().text, Left);
     }
 
     /// The hotkey was pressed once: ask for the second press while the time runs out.
@@ -479,12 +486,12 @@ impl Ui {
         if secs <= 0.0 {
             return;
         }
-        self.cv.fill(r, TEXT);
+        self.cv.fill(r, pal().text);
         let (m, y) = (self.d(M), r.y + r.h / 2);
-        self.cv.text(&format!("{} again", self.hotkey_label().to_lowercase()), rect(m, y - self.d(50.0), r.w, self.d(36.0)), self.d(26.0), Bold, PAGE, Left);
-        self.cv.text("to dodge this match", rect(m, y - self.d(12.0), r.w, self.d(26.0)), self.d(16.0), Text, PAGE, Left);
+        self.cv.text(&format!("{} again", self.hotkey_label().to_lowercase()), rect(m, y - self.d(50.0), r.w, self.d(36.0)), self.d(26.0), Bold, pal().page, Left);
+        self.cv.text("to dodge this match", rect(m, y - self.d(12.0), r.w, self.d(26.0)), self.d(16.0), Text, pal().page, Left);
         let left = (secs / ARM_SECONDS).clamp(0.0, 1.0);
-        self.cv.fill(rect(m, y + self.d(30.0), ((r.w - 2 * m) as f64 * left) as i32, self.d(12.0)), PAGE);
+        self.cv.fill(rect(m, y + self.d(30.0), ((r.w - 2 * m) as f64 * left) as i32, self.d(12.0)), pal().page);
     }
 
     // ---- the match
@@ -503,7 +510,7 @@ impl Ui {
         if let Some(i) = shown {
             let y = self.anim.glide("sel", top_of(i) as f32, 24.0).round() as i32;
             let m = self.d(14.0);
-            self.cv.fill(rect(m, y, a.w - 2 * m, row_h), SEL);
+            self.cv.fill(rect(m, y, a.w - 2 * m, row_h), pal().sel);
         }
         let mut n = 0;
         for (i, t) in b.teams.iter().enumerate() {
@@ -516,7 +523,7 @@ impl Ui {
                     let same = |q: Option<&Player>| q.is_some_and(|q| q.party.is_some_and(|x| x.0 == g));
                     let y0 = if k > 0 && same(t.players.get(k - 1)) { r.y } else { r.y + self.d(5.0) };
                     let y1 = if same(t.players.get(k + 1)) { r.bottom() } else { r.bottom() - self.d(5.0) };
-                    self.cv.fill(rect(self.d(8.0), y0, self.d(2.0), y1 - y0), BLUE);
+                    self.cv.fill(rect(self.d(8.0), y0, self.d(2.0), y1 - y0), pal().blue);
                 }
                 self.draw_player(r, p, n, Some(n) == shown);
                 n += 1;
@@ -525,17 +532,20 @@ impl Ui {
         if b.phase == Phase::Select {
             // the enemy team isn't known yet: their place shows which agent to pick
             let (x, y) = (self.d(M), top_of(first.max(5)) - head + self.d(4.0));
-            if let Some(m) = self.view.mine.clone().filter(|m| !m.agents.is_empty()) {
+            let empty = b.teams.len() < 2;
+            if let Some(m) = self.view.mine.clone().filter(|m| empty && !m.agents.is_empty()) {
                 let team = || b.teams.iter().filter(|t| t.mine).flat_map(|t| &t.players);
                 let on = team().find(|p| p.me).and_then(|p| p.agent.clone());
                 let taken: Vec<String> = team().filter(|p| !p.me).filter_map(|p| p.agent.clone()).collect();
                 self.draw_agents(x, y, &m, on.as_deref(), &taken, 3, self.d(29.0));
             }
             let y = a.bottom() - under - self.d(42.0);
-            self.small(x, y + self.d(7.0), a.w - 2 * x, "the enemy team shows up when the match starts", DIM);
+            if empty {
+                self.small(x, y + self.d(7.0), a.w - 2 * x, "the enemy team shows up when the match starts", pal().dim);
+            }
             let r = rect(a.w - x - self.d(120.0), y, self.d(120.0), self.d(32.0));
             let hk = if self.flag("hotkey_enabled") { format!(", or {} twice", self.hotkey_label()) } else { String::new() };
-            self.button(r, "dodge", TEXT, true, Act::Dodge, &format!("Leave this match (D{hk})"));
+            self.button(r, "dodge", pal().text, true, Act::Dodge, &format!("Leave this match (D{hk})"));
         }
         if let Some(p) = shown.map(|i| all[i]) {
             self.draw_details(rect(0, a.bottom() - under, a.w, under), p);
@@ -545,7 +555,7 @@ impl Ui {
     /// The team's name, with the headings for the columns.
     fn draw_heading(&mut self, y: i32, h: i32, t: &Side, n: usize) {
         let e = ease_out(self.anim.enter(("strip", n), n as f32 * 0.1, 0.3));
-        let c = mix(PAGE, DIM, e);
+        let c = mix(pal().page, pal().dim, e);
         let put = |ui: &Ui, x: f32, w: f32, s: &str, al| ui.cv.text(s, rect(ui.d(x), y, ui.d(w), h), ui.d(11.0), Text, c, al);
         let avg = t.avg.as_ref().map_or(String::new(), |a| format!(", avg {}", a.name.to_lowercase()));
         put(self, FACE, 240.0, &format!("{}{avg}", if t.mine { "your team" } else { "enemy team" }), Left);
@@ -559,8 +569,8 @@ impl Ui {
             put(self, GUNS[1].0, GUNS[1].1, "phantom", Center);
         }
         for ((x, w), tip) in [
-            (NUMS[0], "Kills per death in all their ranked games this act"),
-            (NUMS[1], "Headshot % in all their ranked games this act"),
+            (NUMS[0], "Kills per death in their last 15 ranked games"),
+            (NUMS[1], "Headshot % in their last 15 ranked games"),
             (NUMS[2], "Win % over this whole act"),
             (FORM_AT, "Their last 3 ranked games, newest first"),
         ] {
@@ -578,20 +588,34 @@ impl Ui {
         self.hit(r, act.clone(), "");
         let m = self.d(14.0);
         let inner = rect(m, r.y, r.w - 2 * m, r.h);
-        if !picked {
-            self.cv.tint(inner, 0xffffff, 0.05 * hover);
+        if pal().stripes && n % 2 == 1 && !picked {
+            self.cv.fill(inner, pal().well);
         }
-        self.cv.fill(rect(m, r.bottom() - 1, inner.w, 1), LINE);
+        if !picked {
+            self.cv.tint(inner, pal().text, 0.05 * hover);
+        }
+        self.cv.fill(rect(m, r.bottom() - 1, inner.w, 1), pal().line);
         let col = |ui: &Ui, c: (f32, f32)| rect(ui.d(c.0), r.y, ui.d(c.1), r.h);
         let size = self.d(13.0);
 
         let f = self.d(24.0).min(r.h - 2);
         let fr = rect(self.d(FACE), r.y + (r.h - f) / 2, f, f);
         self.face(p.agent_icon.as_ref(), fr);
-        self.hit(fr, act.clone(), p.agent.clone().unwrap_or_default());
+        // their mastery on this agent, in the corner of its picture
+        if let Some(lv) = p.mastery {
+            let t = lv.to_string();
+            let (bh, bs) = (self.d(11.0), self.d(9.0));
+            let bw = self.cv.width(&t, bs, Bold) + self.d(4.0);
+            let br = rect(fr.right() - bw + self.d(3.0), fr.bottom() - bh + self.d(2.0), bw, bh);
+            self.cv.fill(br, pal().page);
+            self.cv.text(&t, br, bs, Bold, pal().text, Center);
+        }
+        let agent = p.agent.clone().unwrap_or_default();
+        let tip = match p.mastery { Some(lv) if !agent.is_empty() => format!("{agent}, mastery level {lv}"), _ => agent };
+        self.hit(fr, act.clone(), tip);
 
         let nr = col(self, NAME);
-        self.cv.text(short_name(&p.name), nr, size, Bold, if p.me { BLUE } else if p.hidden { DIM } else { TEXT }, Left);
+        self.cv.text(short_name(&p.name), nr, size, Bold, if p.me { pal().blue } else if p.hidden { pal().dim } else { pal().text }, Left);
         if p.hidden {
             self.hit(nr, act.clone(), "They hide their name, so this is their agent");
         }
@@ -600,10 +624,10 @@ impl Ui {
         let kr = col(self, RANK);
         match &p.rank {
             Some(k) => {
-                self.cv.text(&k.name, kr, size, Text, mix(DIM, TEXT, 0.35), Left);
+                self.cv.text(&k.name, kr, size, Text, mix(pal().dim, pal().text, 0.35), Left);
                 if k.tier > 2 {
                     let rr = rect(self.d(RR.0 - 8.0), r.y, self.d(RR.1 + 8.0), r.h);
-                    self.cv.text(&k.rr.to_string(), rr, size, Text, if p.brink.is_some() { TEXT } else { DIM }, Right);
+                    self.cv.text(&k.rr.to_string(), rr, size, Text, if p.brink.is_some() { pal().text } else { pal().dim }, Right);
                 }
                 let mut tip = if k.tier > 2 { format!("{}, {} RR", k.name, k.rr) } else { k.name.clone() };
                 if let Some(s) = stakes(p) {
@@ -613,14 +637,14 @@ impl Ui {
                     // up in blue, down in white, right after the RR
                     let k = ease_out(self.anim.enter(("brink", id, b == Brink::Up), wait + 0.25, 0.35));
                     let (up, h) = (b == Brink::Up, self.d(6.0));
-                    let c = mix(PAGE, if up { BLUE } else { TEXT }, k);
+                    let c = mix(pal().page, if up { pal().blue } else { pal().text }, k);
                     self.cv.tri(rect(self.d(RR.0 + RR.1 + 4.0), r.y + (r.h - h) / 2, self.d(8.0), h), up, c);
                 }
                 let end = self.d(RR.0 + RR.1 + 14.0);
                 self.hit(rect(kr.x, r.y, end - kr.x, r.h), act.clone(), tip);
             }
             None if p.loading => self.waiting(kr, n),
-            None => self.cv.text("-", kr, size, Text, DARK, Left),
+            None => self.cv.text("-", kr, size, Text, pal().dark, Left),
         }
 
         // the numbers count up as they come in
@@ -634,10 +658,15 @@ impl Ui {
             self.cv.text(&s.show(f), nr, size, if i == 0 { Bold } else { Text }, s.col, Right);
             self.hit(nr, act.clone(), {
                 let over = if i == 2 { format!("this act, {} games", p.games) } else {
-                    match &p.act {
-                        Some(a) if a.done => format!("this act, {} games", a.games),
-                        Some(a) => format!("{} of {} games this act, still adding", a.games, a.total),
-                        None => format!("last {} ranked games", p.recent.len()),
+                    let last = format!("last {} ranked games", p.recent.len());
+                    let whole = |a: &Tally| match i {
+                        0 => Some(format!("{:.2}", a.k as f64 / a.d.max(1) as f64)),
+                        _ => pct(a.head, a.hits).map(|h| format!("{h}%")),
+                    };
+                    match p.act.as_ref().filter(|a| a.k + a.d > 0) {
+                        Some(a) if a.done => whole(a).map_or(last.clone(), |w| format!("{last}. This act: {w} over {} games", a.games)),
+                        Some(a) => format!("{last}. This act still loading, {} of {} games", a.games, a.total),
+                        None => last,
                     }
                 };
                 if s.value.is_some() { format!("{} {}, {over}", s.name, s.show(1.0)) } else { format!("{}: not known", s.name) }
@@ -646,7 +675,7 @@ impl Ui {
         let form = col(self, FORM_AT);
         for (i, g) in p.recent.iter().take(FORM).enumerate() {
             let x = form.x + i as i32 * self.d(13.0);
-            self.cv.text(if g.won { "W" } else { "L" }, rect(x, r.y, self.d(12.0), r.h), size, if g.won { Bold } else { Text }, if g.won { TEXT } else { DARK }, Left);
+            self.cv.text(if g.won { "W" } else { "L" }, rect(x, r.y, self.d(12.0), r.h), size, if g.won { Bold } else { Text }, if g.won { pal().text } else { pal().dark }, Left);
         }
         if !p.recent.is_empty() {
             self.hit(form, act.clone(), "Their last 3 ranked games, newest first");
@@ -667,41 +696,44 @@ impl Ui {
             }
         }
         if e < 1.0 {
-            self.cv.tint(rect(0, r.y, r.w, r.h), PAGE, 1.0 - e);
+            self.cv.tint(rect(0, r.y, r.w, r.h), pal().page, 1.0 - e);
         }
     }
 
     /// Everything about one player, under the two teams.
     fn draw_details(&mut self, r: Rect, p: &Player) {
+        if self.loadout {
+            return self.draw_loadout(r, p);
+        }
         let id = p.puuid.as_str();
-        self.cv.fill(rect(r.x, r.y, r.w, 1), EDGE);
+        self.cv.fill(rect(r.x, r.y, r.w, 1), pal().edge);
         self.hit(r, Act::None, "");
         let (x, w) = (self.d(M), self.d(290.0));
         let mut y = r.y + self.d(12.0);
 
         let (name, tag) = p.name.split_once('#').map_or((p.name.as_str(), String::new()), |(a, b)| (a, format!("#{b}")));
         let h = self.d(24.0);
-        let mut e = self.put(x, y, h, name, 17.0, Bold, if p.me { BLUE } else { TEXT });
+        let mut e = self.put(x, y, h, name, 17.0, Bold, if p.me { pal().blue } else { pal().text });
         if !tag.is_empty() && !p.hidden {
-            e = self.put(e, y + self.d(2.0), h, &tag, 12.0, Text, DIM) + self.d(6.0);
+            e = self.put(e, y + self.d(2.0), h, &tag, 12.0, Text, pal().dim) + self.d(6.0);
             let bw = self.button_w("copy");
             if e + bw < self.d(330.0) {
-                self.button(rect(e, y + self.d(2.0), bw, self.d(21.0)), "copy", DIM, false, Act::Copy(p.name.clone()), "Copy the name");
+                self.button(rect(e, y + self.d(2.0), bw, self.d(21.0)), "copy", pal().dim, false, Act::Copy(p.name.clone()), "Copy the name");
             }
         }
         y += self.d(28.0);
         if let Some(k) = &p.rank {
             let t = if k.tier > 2 { format!("{}, {} rr", k.name.to_lowercase(), k.rr) } else { "unranked".into() };
             let peak = p.peak.as_ref().filter(|k| k.tier > 2).map(|k| format!("peak {}", k.name.to_lowercase())).unwrap_or_default();
-            self.small(x, y, w, &t, TEXT);
-            self.cv.text(&peak, rect(x, y, w, self.d(18.0)), self.d(12.0), Text, DIM, Right);
+            self.small(x, y, w, &t, pal().text);
+            self.cv.text(&peak, rect(x, y, w, self.d(18.0)), self.d(12.0), Text, pal().dim, Right);
             y += self.d(23.0);
             if k.tier > 2 {
                 self.blocks(id, rect(x, y, w, self.d(10.0)), k.rr as f32 / 100.0);
             }
             y += self.d(16.0);
             if let Some(s) = stakes(p) {
-                self.small(x, y, w, &s, if p.brink == Some(Brink::Up) { BLUE } else { TEXT });
+                self.small(x, y, w, &s, if p.brink == Some(Brink::Up) { pal().blue } else { pal().text });
                 y += self.d(18.0);
             }
         } else if p.loading {
@@ -715,20 +747,20 @@ impl Ui {
         if let Some(m) = &p.memo.last {
             about.push(format!("met {}, last {} {}", times(p.memo.met), when(m.t), if m.same { "with you" } else { "against you" }));
         }
-        self.small(x, y, w, &about.join(", "), DIM);
+        self.small(x, y, w, &about.join(", "), pal().dim);
         if !p.memo.note.is_empty() {
-            self.small(x, y + self.d(18.0), w, &format!("note: {}", p.memo.note), TEXT);
+            self.small(x, y + self.d(18.0), w, &format!("note: {}", p.memo.note), pal().text);
         }
 
         // their last games
         let (x2, w2) = (self.d(420.0), self.d(320.0));
         let mut y = r.y + self.d(14.0);
         if !p.recent.is_empty() || p.stats_loading {
-            self.small(x2, y, w2, "last matches", DIM);
+            self.small(x2, y, w2, "last matches", pal().dim);
             let n = p.recent.len();
             if n > FORM {
                 let t = format!("won {} of the last {n}", p.recent.iter().filter(|g| g.won).count());
-                self.cv.text(&t, rect(x2, y, w2, self.d(18.0)), self.d(12.0), Text, TEXT, Right);
+                self.cv.text(&t, rect(x2, y, w2, self.d(18.0)), self.d(12.0), Text, pal().text, Right);
             }
         }
         y += self.d(24.0);
@@ -737,7 +769,7 @@ impl Ui {
             y += self.d(60.0);
         }
         for g in p.recent.iter().take(FORM) {
-            let c = if g.won { TEXT } else { DIM };
+            let c = if g.won { pal().text } else { pal().dim };
             self.small(x2, y, w2, &format!("{:<6}{}", g.score, g.map.to_lowercase()), c);
             self.cv.text(&g.kda(), rect(x2, y, w2, self.d(18.0)), self.d(12.0), Text, c, Right);
             let tip = format!("{} as {}, {}. Kills / deaths / assists: {}", if g.won { "Won" } else { "Lost" }, g.agent, when(g.start), g.kda());
@@ -749,19 +781,85 @@ impl Ui {
         if self.flag("show_skins") {
             y += self.d(10.0);
             for s in &p.skins {
-                self.small(x2, y, w2, &s.name.to_lowercase(), if s.plain { DARK } else { DIM });
+                self.small(x2, y, w2, &s.name.to_lowercase(), if s.plain { pal().dark } else { pal().dim });
                 y += self.d(18.0);
             }
         }
 
+        let bw = self.button_w("loadout");
+        self.button(rect(r.right() - self.d(M) - bw, r.bottom() - self.d(34.0), bw, self.d(26.0)), "loadout", pal().text, false, Act::Loadout, "Every gun's skin and buddy, their sprays and card (L)");
         if !p.me {
             let tag = p.memo.tag.as_str();
             self.buttons(x, r.bottom() - self.d(34.0), &[
-                ("note", TEXT, false, Act::Note, "Write something about them (N)"),
-                ("good", BLUE, tag == "good", Act::Tag("good"), "Mark them as a good player (T)"),
-                ("wintrader/avoid", TEXT, tag == "avoid", Act::Tag("avoid"), "Warn me next time I'm with them (T)"),
+                ("note", pal().text, false, Act::Note, "Write something about them (N)"),
+                ("good", pal().blue, tag == "good", Act::Tag("good"), "Mark them as a good player (T)"),
+                ("wintrader/avoid", pal().text, tag == "avoid", Act::Tag("avoid"), "Warn me next time I'm with them (T)"),
             ]);
         }
+    }
+
+    /// Everything they have equipped: every gun with its skin and buddy, their card and sprays.
+    fn draw_loadout(&mut self, r: Rect, p: &Player) {
+        self.cv.fill(rect(r.x, r.y, r.w, 1), pal().edge);
+        self.hit(r, Act::None, "");
+        let (m, g) = (self.d(M), &p.gear);
+        let side = self.d(150.0);
+        let (gx, gw) = (m, r.w - 2 * m - side - self.d(12.0));
+        let top = r.y + self.d(10.0);
+        self.small(gx, top, gw, &format!("{}'s loadout. hover a gun for its skin", short_name(&p.name)).to_lowercase(), pal().dim);
+        let (y0, y1) = (top + self.d(24.0), r.bottom() - self.d(40.0));
+        if g.guns.is_empty() {
+            self.small(gx, y0, gw, "riot hasn't sent their loadout yet", pal().dark);
+        }
+        let cols = 7;
+        let rows = g.guns.len().div_ceil(cols).max(1) as i32;
+        let (cw, ch) = (gw / cols as i32, ((y1 - y0) / rows).min(self.d(44.0)));
+        for (i, gun) in g.guns.iter().enumerate() {
+            let cell = rect(gx + (i % cols) as i32 * cw, y0 + (i / cols) as i32 * ch, cw - self.d(6.0), ch - self.d(4.0));
+            if self.hot(cell) {
+                self.cv.fill(cell, pal().well);
+            }
+            let pr = rect(cell.x + self.d(4.0), cell.y + self.d(2.0), cell.w - self.d(8.0), cell.h - self.d(4.0));
+            // default guns stay faint, so the skins stand out
+            if !self.pic(gun.icon.as_ref(), pr, Fit::Contain, if gun.plain { 0.4 } else { 1.0 }) {
+                self.cv.text(&gun.weapon.to_lowercase(), pr, self.d(11.0), Text, pal().dark, Center);
+            }
+            let mut tip = gun.skin.clone();
+            if let Some((name, icon)) = &gun.buddy {
+                let bs = self.d(14.0);
+                self.pic(icon.as_ref(), rect(cell.right() - bs, cell.bottom() - bs, bs, bs), Fit::Contain, 1.0);
+                tip += &format!(", buddy: {name}");
+            }
+            self.hit(cell, Act::None, tip);
+        }
+
+        // their card, and their sprays under it
+        let sx = r.right() - m - side;
+        let cs = self.d(64.0);
+        let cr = rect(sx, top, cs, cs);
+        match &g.card {
+            Some((name, icon)) => {
+                if !self.pic(icon.as_ref(), cr, Fit::Contain, 1.0) {
+                    self.cv.fill(cr, pal().line);
+                }
+                self.hit(cr, Act::None, format!("Card: {name}"));
+            }
+            None => self.small(sx, top, side, "no card", pal().dark),
+        }
+        let sy = top + cs + self.d(8.0);
+        let ss = self.d(34.0);
+        if g.sprays.is_empty() {
+            self.small(sx, sy, side, "no sprays sent", pal().dark);
+        }
+        for (i, (name, icon)) in g.sprays.iter().take(4).enumerate() {
+            let sr = rect(sx + i as i32 * (ss + self.d(4.0)), sy, ss, ss);
+            if !self.pic(icon.as_ref(), sr, Fit::Contain, 1.0) {
+                self.cv.fill(sr, pal().line);
+            }
+            self.hit(sr, Act::None, format!("Spray: {name}"));
+        }
+        let bw = self.button_w("back");
+        self.button(rect(r.right() - m - bw, r.bottom() - self.d(34.0), bw, self.d(26.0)), "back", pal().text, false, Act::Loadout, "Back to their stats (L)");
     }
 
     // ---- between matches
@@ -776,7 +874,7 @@ impl Ui {
             let y = a.y + self.d(150.0);
             let beat = 0.65 + 0.35 * (self.anim.wave(1.6) * TAU).sin();
             self.cv.logo(x, y, s, beat);
-            self.wrap(&t, rect(x, y + 5 * s + self.d(28.0), self.d(520.0), a.h), 16.0, TEXT);
+            self.wrap(&t, rect(x, y + 5 * s + self.d(28.0), self.d(520.0), a.h), 16.0, pal().text);
             return;
         }
         let Some(s) = v.session else { return self.waiting(rect(x, a.y, a.w, self.d(60.0)), 0) };
@@ -787,7 +885,7 @@ impl Ui {
         if let Some(k) = &s.rank {
             let up = s.rank_up().map(|(mid, old, _)| (mid.to_string(), old.tier));
             let head = if up.is_some() { "you ranked up" } else { "your rank" };
-            self.cv.text(head, rect(x, a.y + self.d(10.0), left, self.d(34.0)), self.d(20.0), Text, TEXT, Left);
+            self.cv.text(head, rect(x, a.y + self.d(10.0), left, self.d(34.0)), self.d(20.0), Text, pal().text, Left);
             let band_h = self.d(54.0);
             let top = a.y + self.d(62.0);
             let ranked = k.tier > 2;
@@ -804,14 +902,14 @@ impl Ui {
                 }
             };
             if ranked {
-                row(self, top, line, k.tier + 1, 16.0, Text, DARK);
-                row(self, top + line + band_h, line, k.tier - 1, 16.0, Text, mix(PAGE, if up.is_some() { TEXT } else { DARK }, settled));
-                row(self, top + 2 * line + band_h, line, k.tier - 2, 16.0, Text, mix(PAGE, DARK, settled));
-                self.cv.fill(rect(0, by, left, band_h), BLUE); // over the names it passes
-                row(self, by, band_h, if settled < 0.5 { up.as_ref().map_or(k.tier, |u| u.1) } else { k.tier }, 26.0, Bold, PAGE);
+                row(self, top, line, k.tier + 1, 16.0, Text, pal().dark);
+                row(self, top + line + band_h, line, k.tier - 1, 16.0, Text, mix(pal().page, if up.is_some() { pal().text } else { pal().dark }, settled));
+                row(self, top + 2 * line + band_h, line, k.tier - 2, 16.0, Text, mix(pal().page, pal().dark, settled));
+                self.cv.fill(rect(0, by, left, band_h), pal().blue); // over the names it passes
+                row(self, by, band_h, if settled < 0.5 { up.as_ref().map_or(k.tier, |u| u.1) } else { k.tier }, 26.0, Bold, pal().page);
             } else {
-                self.cv.fill(rect(0, by, left, band_h), BLUE);
-                self.put(x, by, band_h, "unranked", 26.0, Bold, PAGE);
+                self.cv.fill(rect(0, by, left, band_h), pal().blue);
+                self.put(x, by, band_h, "unranked", 26.0, Bold, pal().page);
             }
             if ranked {
                 let y = top + 3 * line + band_h + self.d(20.0);
@@ -821,7 +919,7 @@ impl Ui {
                     Some(n) => format!("{v:.0} rr, {} to {}", 100 - k.rr, n.name.to_lowercase()),
                     None => format!("{v:.0} rr"),
                 };
-                self.cv.text(&t, rect(x, y + self.d(24.0), left - x, self.d(22.0)), self.d(14.0), Text, TEXT, Left);
+                self.cv.text(&t, rect(x, y + self.d(24.0), left - x, self.d(22.0)), self.d(14.0), Text, pal().text, Left);
             }
         }
 
@@ -830,12 +928,12 @@ impl Ui {
         let mut y = a.y + self.d(18.0);
         if let Some(l) = &s.last {
             let g = &l.game;
-            self.small(x, y, w, "last ranked match", DIM);
+            self.small(x, y, w, "last ranked match", pal().dim);
             y += self.d(24.0);
             let h = self.d(26.0);
             let e = self.put(x, y, h, &format!("{} {}", result_word(g), g.score), 18.0, Bold, result_col(g)) + self.d(12.0);
             let t = g.rr.map_or(String::new(), |n| format!("{n:+} rr"));
-            self.put(e, y + self.d(2.0), h, &t, 13.0, Text, TEXT);
+            self.put(e, y + self.d(2.0), h, &t, 13.0, Text, pal().text);
             self.hit(rect(x, y, w, h), Act::None, format!("{}, {} average combat score", when(g.start), g.acs));
             y += self.d(32.0);
             let place = if l.place == 1 { "best in the match".into() } else { format!("{} in the match", nth(l.place)) };
@@ -847,16 +945,16 @@ impl Ui {
                 }
             }
             for (i, t) in lines.iter().enumerate() {
-                self.small(x, y, w, t, if i < 2 { TEXT } else { DIM });
+                self.small(x, y, w, t, if i < 2 { pal().text } else { pal().dim });
                 y += self.d(20.0);
             }
             y += self.d(24.0);
         }
         let foot = a.bottom() - self.d(40.0);
         if s.games.is_empty() {
-            self.wrap("No ranked games tonight. Players show up here when your next ranked match starts.", rect(x, y, w, a.h), 13.0, DIM);
+            self.wrap("No ranked games tonight. Players show up here when your next ranked match starts.", rect(x, y, w, a.h), 13.0, pal().dim);
         } else {
-            self.small(x, y, w, &format!("tonight, {} won, {} lost", s.w, s.l), DIM);
+            self.small(x, y, w, &format!("tonight, {} won, {} lost", s.w, s.l), pal().dim);
             y += self.d(24.0);
         }
         for (i, g) in s.games.iter().enumerate() {
@@ -865,7 +963,7 @@ impl Ui {
                 break;
             }
             let e = ease_out(self.anim.enter(("game", &g.mid), 0.1 + i as f32 * 0.05, 0.3));
-            let c = mix(PAGE, if g.won { TEXT } else { DIM }, e);
+            let c = mix(pal().page, if g.won { pal().text } else { pal().dim }, e);
             let rr = g.rr.map_or("  ?".into(), |n| format!("{n:+}"));
             self.cv.text(&format!("{rr:<5}{:<10}{}", g.agent.to_lowercase(), g.map.to_lowercase()), r, self.d(13.0), Text, c, Left);
             if g.up.is_some() {
@@ -879,7 +977,7 @@ impl Ui {
             y += r.h;
         }
         let bw = self.button_w("refresh");
-        self.button(rect(a.w - self.d(M) - bw + self.d(8.0), a.bottom() - self.d(34.0), bw, self.d(26.0)), "refresh", DIM, false, Act::Refresh, "Look for new games (R)");
+        self.button(rect(a.w - self.d(M) - bw + self.d(8.0), a.bottom() - self.d(34.0), bw, self.d(26.0)), "refresh", pal().dim, false, Act::Refresh, "Look for new games (R)");
     }
 
     // ---- you
@@ -889,14 +987,14 @@ impl Ui {
     fn bar_row(&mut self, x: i32, y: i32, h: i32, b: &Bar, top: bool, cols: (f32, f32, f32)) {
         let (bx, px, gx) = (x + self.d(cols.0), x + self.d(cols.1), x + self.d(cols.2));
         let sure = b.sure();
-        self.cv.text(&b.name, rect(x, y, bx - x - self.d(6.0), h), self.d(12.0), Text, if sure { TEXT } else { DIM }, Left);
+        self.cv.text(&b.name, rect(x, y, bx - x - self.d(6.0), h), self.d(12.0), Text, if sure { pal().text } else { pal().dim }, Left);
         let full = px - bx - self.d(8.0);
         let f = self.anim.glide_from(("bar", &b.name, x, y), 0.0, b.pct() as f32 / 100.0, 7.0);
-        let (bh, c) = (self.d(10.0), if top { BLUE } else if sure { DARK } else { 0x2a2c2f });
+        let (bh, c) = (self.d(10.0), if top { pal().blue } else if sure { pal().dark } else { pal().track });
         self.cv.fill(rect(bx, y + (h - bh) / 2, (full as f32 * f) as i32, bh), c);
         let t = if sure { format!("{}%", b.pct()) } else { "-".into() };
-        self.cv.text(&t, rect(px, y, self.d(36.0), h), self.d(13.0), if top { Bold } else { Text }, if top { BLUE } else { TEXT }, Right);
-        self.small(gx, y + (h - self.d(18.0)) / 2, self.d(80.0), &format!("{} game{}", b.games, if b.games == 1 { "" } else { "s" }), DARK);
+        self.cv.text(&t, rect(px, y, self.d(36.0), h), self.d(13.0), if top { Bold } else { Text }, if top { pal().blue } else { pal().text }, Right);
+        self.small(gx, y + (h - self.d(18.0)) / 2, self.d(80.0), &format!("{} game{}", b.games, if b.games == 1 { "" } else { "s" }), pal().dark);
         self.hit(rect(x, y, gx + self.d(76.0) - x, h), Act::None, format!("{}: {} won, {} lost", b.name, b.wins, b.games - b.wins));
     }
 
@@ -904,8 +1002,8 @@ impl Ui {
     fn draw_agents(&mut self, x: i32, y: i32, m: &Mine, on: Option<&str>, taken: &[String], n: usize, h: i32) {
         let (say, top) = m.agent_tip(on, taken);
         let top = top.map(|b| b.name.clone());
-        self.small(x, y, self.d(300.0), "your agents", DIM);
-        self.cv.text(&say, rect(x, y + self.d(20.0), self.d(530.0), self.d(20.0)), self.d(13.0), Bold, TEXT, Left);
+        self.small(x, y, self.d(300.0), "your agents", pal().dim);
+        self.cv.text(&say, rect(x, y + self.d(20.0), self.d(530.0), self.d(20.0)), self.d(13.0), Bold, pal().text, Left);
         // most played first, but the one to pick and the one you're on are always there
         let must = |b: &Bar| Some(&b.name) == top.as_ref() || Some(b.name.as_str()) == on;
         let mut left = n.saturating_sub(m.agents.iter().filter(|b| must(b)).count());
@@ -917,7 +1015,7 @@ impl Ui {
             self.face(icon.as_ref(), rect(x, y + (h - f) / 2, f, f));
             let x = x + self.d(38.0);
             self.bar_row(x, y, h, b, Some(&b.name) == top.as_ref(), (80.0, 220.0, 268.0));
-            self.small(x + self.d(350.0), y + (h - self.d(18.0)) / 2, self.d(90.0), &format!("{:.2} k/d", b.kd), DIM);
+            self.small(x + self.d(350.0), y + (h - self.d(18.0)) / 2, self.d(90.0), &format!("{:.2} k/d", b.kd), pal().dim);
         }
     }
 
@@ -926,16 +1024,16 @@ impl Ui {
         let (x, x2) = (self.d(M), self.d(420.0));
         let Some(m) = self.view.mine.clone() else {
             let t = if self.view.connected == Some(false) { self.view.message.clone() } else { "Adding up your games...".into() };
-            self.wrap(&t, rect(x, a.y + self.d(16.0), a.w - 2 * x, a.h), 13.0, DIM);
+            self.wrap(&t, rect(x, a.y + self.d(16.0), a.w - 2 * x, a.h), 13.0, pal().dim);
             return;
         };
         if m.w + m.l == 0 {
-            self.wrap("Your ranked games show up here once you've played some.", rect(x, a.y + self.d(16.0), a.w - 2 * x, a.h), 13.0, DIM);
+            self.wrap("Your ranked games show up here once you've played some.", rect(x, a.y + self.d(16.0), a.w - 2 * x, a.h), 13.0, pal().dim);
             return;
         }
         let say = |ui: &Ui, x: i32, y: i32, head: &str, t: &str| {
-            ui.small(x, y, ui.d(320.0), head, DIM);
-            ui.cv.text(t, rect(x, y + ui.d(20.0), ui.d(330.0), ui.d(20.0)), ui.d(13.0), Bold, TEXT, Left);
+            ui.small(x, y, ui.d(320.0), head, pal().dim);
+            ui.cv.text(t, rect(x, y + ui.d(20.0), ui.d(330.0), ui.d(20.0)), ui.d(13.0), Bold, pal().text, Left);
         };
 
         // how far the next rank is
@@ -948,36 +1046,36 @@ impl Ui {
                     Some(n) => (format!("{to} is about"), format!("{n} game{} away", if n == 1 { "" } else { "s" })),
                     None => (to.clone(), "not at this pace".into()),
                 };
-                self.cv.text(&head, rect(x, y, w, self.d(20.0)), self.d(13.0), Text, TEXT, Left);
-                self.cv.text(&big, rect(x, y + self.d(20.0), w, self.d(36.0)), self.d(26.0), Bold, if r.games.is_some() { BLUE } else { TEXT }, Left);
+                self.cv.text(&head, rect(x, y, w, self.d(20.0)), self.d(13.0), Text, pal().text, Left);
+                self.cv.text(&big, rect(x, y + self.d(20.0), w, self.d(36.0)), self.d(26.0), Bold, if r.games.is_some() { pal().blue } else { pal().text }, Left);
                 let t = match (r.best, r.worst) {
                     (Some(b), Some(w)) => format!("{b} if you're lucky, {w} if you're not"),
                     (Some(b), None) => format!("{b} if you're lucky. if you're not, it won't happen."),
                     _ => "win more than you do now and it starts counting down".into(),
                 };
-                self.small(x, y + self.d(60.0), self.d(390.0), &t, DIM);
+                self.small(x, y + self.d(60.0), self.d(390.0), &t, pal().dim);
                 // the ranks on the way, ten blocks each
                 let n = (r.to.tier - k.tier) as i32;
                 let (gap, by) = (self.d(3.0), y + self.d(88.0));
                 let f = self.anim.glide_from("road", 0.0, k.rr as f32 / 10.0, 7.0);
                 for i in 0..n * 10 {
                     let at = |i: i32| x + (w + gap) * i / (n * 10) + i / 10 * gap;
-                    self.cv.fill(rect(at(i), by, at(i + 1) - at(i) - gap - if i % 10 == 9 { gap } else { 0 }, self.d(12.0)), mix(0x2a2c2f, BLUE, (f - i as f32).clamp(0.0, 1.0)));
+                    self.cv.fill(rect(at(i), by, at(i + 1) - at(i) - gap - if i % 10 == 9 { gap } else { 0 }, self.d(12.0)), mix(pal().track, pal().blue, (f - i as f32).clamp(0.0, 1.0)));
                 }
                 for i in 0..n {
                     let name = tier_name(k.tier + i as i64).to_lowercase();
                     let t = if i == 0 && n < 3 { format!("{name}, {} rr", k.rr) } else { name };
-                    self.cv.text(&t, rect(x + (w + gap) * i / n, by + self.d(15.0), w / n, self.d(18.0)), self.d(11.0), Text, DIM, Left);
+                    self.cv.text(&t, rect(x + (w + gap) * i / n, by + self.d(15.0), w / n, self.d(18.0)), self.d(11.0), Text, pal().dim, Left);
                 }
-                self.small(x, by + self.d(35.0), w, &format!("{to} needs {} rr", r.need), TEXT);
+                self.small(x, by + self.d(35.0), w, &format!("{to} needs {} rr", r.need), pal().text);
             }
             (None, Some(k)) if k.tier >= 24 => {
                 say(self, x, y, "next rank", &format!("{}, {} rr", k.name.to_lowercase(), k.rr));
-                self.wrap("From Immortal up, ranks depend on the leaderboard, so there's no forecast.", rect(x, y + self.d(48.0), w, a.h), 12.0, DIM);
+                self.wrap("From Immortal up, ranks depend on the leaderboard, so there's no forecast.", rect(x, y + self.d(48.0), w, a.h), 12.0, pal().dim);
             }
             _ => {
                 say(self, x, y, "next rank", "not enough games yet");
-                self.wrap("valset needs a few ranked wins and losses with their RR first. Riot only shares the newest ones, so this fills in as you play.", rect(x, y + self.d(48.0), w, a.h), 12.0, DIM);
+                self.wrap("valset needs a few ranked wins and losses with their RR first. Riot only shares the newest ones, so this fills in as you play.", rect(x, y + self.d(48.0), w, a.h), 12.0, pal().dim);
             }
         }
 
@@ -986,25 +1084,25 @@ impl Ui {
             let t = match h.per_game { g if g >= 3.0 => "climbing", g if g >= 0.5 => "climbing slowly", g if g > -0.5 => "holding steady", _ => "sinking" };
             say(self, x2, y, "rr health", t);
             let ly = y + self.d(46.0);
-            let e = self.put(x2, ly, self.d(20.0), &format!("{:+.0}", h.win), 13.0, Bold, BLUE);
-            let e = self.put(e + self.d(8.0), ly, self.d(20.0), "a win", 12.0, Text, DIM);
-            let e = self.put(e + self.d(30.0), ly, self.d(20.0), &format!("{:+.0}", h.loss), 13.0, Bold, TEXT);
-            self.put(e + self.d(8.0), ly, self.d(20.0), "a loss", 12.0, Text, DIM);
+            let e = self.put(x2, ly, self.d(20.0), &format!("{:+.0}", h.win), 13.0, Bold, pal().blue);
+            let e = self.put(e + self.d(8.0), ly, self.d(20.0), "a win", 12.0, Text, pal().dim);
+            let e = self.put(e + self.d(30.0), ly, self.d(20.0), &format!("{:+.0}", h.loss), 13.0, Bold, pal().text);
+            self.put(e + self.d(8.0), ly, self.d(20.0), "a loss", 12.0, Text, pal().dim);
             let (bw, by, bh) = (self.d(320.0), y + self.d(78.0), self.d(10.0));
             let f = self.anim.glide_from("health", 0.0, h.wr as f32, 7.0);
-            self.cv.fill(rect(x2, by, bw, bh), LINE);
-            self.cv.fill(rect(x2, by, (bw as f32 * f) as i32, bh), if h.wr >= h.even { BLUE } else { DARK });
-            self.cv.fill(rect(x2 + (bw as f64 * h.even) as i32, by - self.d(6.0), self.d(2.0).max(1), bh + self.d(12.0)), TEXT);
+            self.cv.fill(rect(x2, by, bw, bh), pal().line);
+            self.cv.fill(rect(x2, by, (bw as f32 * f) as i32, bh), if h.wr >= h.even { pal().blue } else { pal().dark });
+            self.cv.fill(rect(x2 + (bw as f64 * h.even) as i32, by - self.d(6.0), self.d(2.0).max(1), bh + self.d(12.0)), pal().text);
             self.hit(rect(x2, by - self.d(6.0), bw, bh + self.d(12.0)), Act::None, "The bar is how often you win. The line is where you'd stay in place.");
-            self.small(x2, y + self.d(98.0), bw, &format!("you win {:.0}%. you need {:.0}% to climb.", h.wr * 100.0, h.even * 100.0), TEXT);
-            self.small(x2, y + self.d(118.0), bw, &format!("{:+.1} rr per game on average", h.per_game), DIM);
+            self.small(x2, y + self.d(98.0), bw, &format!("you win {:.0}%. you need {:.0}% to climb.", h.wr * 100.0, h.even * 100.0), pal().text);
+            self.small(x2, y + self.d(118.0), bw, &format!("{:+.1} rr per game on average", h.per_game), pal().dim);
         } else {
             say(self, x2, y, "rr health", "not enough games yet");
         }
 
         // when you win, and with whom
         let y = a.y + self.d(166.0);
-        self.cv.fill(rect(a.x, y, a.w, 1), LINE);
+        self.cv.fill(rect(a.x, y, a.w, 1), pal().line);
         let (y, h) = (y + self.d(10.0), self.d(24.0));
         say(self, x, y, "best hours", &m.hours_say);
         say(self, x2, y, "who you win with", &m.mates_say);
@@ -1019,7 +1117,7 @@ impl Ui {
         }
 
         let y = a.y + self.d(356.0);
-        self.cv.fill(rect(a.x, y, a.w, 1), LINE);
+        self.cv.fill(rect(a.x, y, a.w, 1), pal().line);
         self.draw_agents(x, y + self.d(10.0), &m, None, &[], 5, self.d(34.0));
         say(self, self.d(560.0), y + self.d(10.0), &format!("last {} games", m.w + m.l), &format!("{} won, {} lost", m.w, m.l));
     }
@@ -1039,23 +1137,28 @@ impl Ui {
         self.scroll[t] = self.scroll[t].clamp(0, self.max_scroll);
         let first = a.y - self.anim.glide(("lscroll", t), self.scroll[t] as f32, 18.0).round() as i32;
         let band = first + self.anim.glide(("lsel", t), (self.sel[t] as i32 * h) as f32, 26.0).round() as i32;
-        if n > 0 {
-            self.cv.fill(rect(a.x, band, a.w, h), BLUE);
-        }
         let row = |i: usize| rect(a.x, first + i as i32 * h, a.w, h);
         let rows: Vec<_> = (0..n).map(|i| (i, row(i))).filter(|(_, r)| r.bottom() > a.y && r.y < a.bottom()).collect();
+        if pal().stripes {
+            for (_, r) in rows.iter().filter(|(i, _)| i % 2 == 1) {
+                self.cv.fill(*r, pal().well);
+            }
+        }
+        if n > 0 {
+            self.cv.fill(rect(a.x, band, a.w, h), pal().blue);
+        }
         rows.into_iter().map(|(i, r)| {
             let k = 1.0 - ((band - r.y).abs() as f32 / h.max(1) as f32).min(1.0);
             let hot = self.anim.glide_if(("lrow", t, i), self.hot(r) && self.dialog.is_none(), 24.0);
-            self.cv.tint(r, 0xffffff, 0.05 * hot * (1.0 - k));
+            self.cv.tint(r, pal().text, 0.05 * hot * (1.0 - k));
             self.hit(r, Act::Row(i), "");
             (i, r, k)
         }).collect()
     }
     /// Two lines of text in a list row.
     fn lines(&self, x: i32, r: Rect, w: i32, a: (&str, Col), b: (&str, Col), k: f32) {
-        self.cv.text(a.0, rect(x, r.y + r.h * 10 / 100, w, r.h * 44 / 100), self.d(14.0), Text, mix(a.1, PAGE, k), Left);
-        self.cv.text(b.0, rect(x, r.y + r.h * 52 / 100, w, r.h * 36 / 100), self.d(11.0), Text, mix(b.1, PAGE, k), Left);
+        self.cv.text(a.0, rect(x, r.y + r.h * 10 / 100, w, r.h * 44 / 100), self.d(14.0), Text, mix(a.1, pal().page, k), Left);
+        self.cv.text(b.0, rect(x, r.y + r.h * 52 / 100, w, r.h * 36 / 100), self.d(11.0), Text, mix(b.1, pal().page, k), Left);
     }
 
     fn draw_players(&mut self, a: Rect) {
@@ -1066,7 +1169,7 @@ impl Ui {
         self.cv.clip(list);
         if rows.is_empty() {
             let t = if self.filter.is_empty() { "Players you meet show up here." } else { "Nobody matches your search." };
-            self.wrap(t, rect(m, list.y + self.d(16.0), list.w - 2 * m, list.h), 14.0, DIM);
+            self.wrap(t, rect(m, list.y + self.d(16.0), list.w - 2 * m, list.h), 14.0, pal().dim);
         }
         for (i, r, k) in self.list(list, rows.len(), h) {
             let p = &rows[i].1;
@@ -1079,37 +1182,37 @@ impl Ui {
             if let Some(t) = mark(&p.tag) {
                 let (w, th) = (self.cv.width(&t.label, self.d(11.0), Text) + self.d(10.0), self.d(18.0));
                 e -= w;
-                let c = if t.loud { TEXT } else { BLUE };
+                let c = if t.loud { pal().text } else { pal().blue };
                 let tr = rect(e, r.y + (h - th) / 2, w, th);
                 if t.loud {
-                    self.cv.fill(tr, mix(c, PAGE, k));
+                    self.cv.fill(tr, mix(c, pal().page, k));
                 }
-                self.cv.text(&t.label, tr, self.d(11.0), Text, if t.loud { mix(PAGE, c, k) } else { mix(c, PAGE, k) }, Center);
+                self.cv.text(&t.label, tr, self.d(11.0), Text, if t.loud { mix(pal().page, c, k) } else { mix(c, pal().page, k) }, Center);
                 e -= self.d(12.0);
             }
             let name = p.name.as_deref().map_or("Hidden name", short_name);
             let (under, c) = if !p.note.is_empty() {
-                (format!("note: {}", p.note), TEXT)
+                (format!("note: {}", p.note), pal().text)
             } else if let Some(m) = last {
-                (format!("met {}, last {} {}", times(p.met.len()), when(m.t), if m.same { "with you" } else { "against you" }), DIM)
+                (format!("met {}, last {} {}", times(p.met.len()), when(m.t), if m.same { "with you" } else { "against you" }), pal().dim)
             } else {
-                (String::new(), DIM)
+                (String::new(), pal().dim)
             };
-            self.lines(x, r, e - x, (name, TEXT), (&under, c), k);
+            self.lines(x, r, e - x, (name, pal().text), (&under, c), k);
         }
         self.cv.clip(a);
         if foot > 0 {
             self.button_bar(rect(a.x, a.bottom() - foot, a.w, foot), &[
-                ("note", BLUE, false, Act::Note, "Write something about them (N)"),
-                ("good", TEXT, false, Act::Tag("good"), "Mark them as a good player (T)"),
-                ("wintrader/avoid", TEXT, false, Act::Tag("avoid"), "Warn me next time I'm with them (T)"),
-                ("clear", DIM, false, Act::Clear, "Remove the note and mark (Del)"),
+                ("note", pal().blue, false, Act::Note, "Write something about them (N)"),
+                ("good", pal().text, false, Act::Tag("good"), "Mark them as a good player (T)"),
+                ("wintrader/avoid", pal().text, false, Act::Tag("avoid"), "Warn me next time I'm with them (T)"),
+                ("clear", pal().dim, false, Act::Clear, "Remove the note and mark (Del)"),
             ]);
         }
         let r = rect(a.x, a.y, a.w, bar);
         let hot = self.anim.glide_if("search", self.hot(r), 20.0);
-        let (t, c) = if self.filter.is_empty() { ("/ search by name or note".to_string(), DIM) } else { (format!("/ {}", self.filter), BLUE) };
-        self.cv.text(&t, rect(m, r.y, r.w - 2 * m, bar), self.d(13.0), Text, mix(c, TEXT, hot), Left);
+        let (t, c) = if self.filter.is_empty() { ("/ search by name or note".to_string(), pal().dim) } else { (format!("/ {}", self.filter), pal().blue) };
+        self.cv.text(&t, rect(m, r.y, r.w - 2 * m, bar), self.d(13.0), Text, mix(c, pal().text, hot), Left);
         self.hit(r, Act::Search, "");
     }
 
@@ -1121,16 +1224,16 @@ impl Ui {
         let mut a = a;
         if self.view.game_open {
             let b = self.d(32.0);
-            self.cv.text("Close VALORANT before loading a save.", rect(m, a.y, a.w - 2 * m, b), self.d(13.0), Text, TEXT, Left);
+            self.cv.text("Close VALORANT before loading a save.", rect(m, a.y, a.w - 2 * m, b), self.d(13.0), Text, pal().text, Left);
             a = rect(a.x, a.y + b, a.w, a.h - b);
         }
         let mut bar = vec![];
         if sel > 0 {
-            bar.push(("load", BLUE, false, Act::Open, "Put these settings on your account (Enter)"));
-            bar.push(("delete", TEXT, false, Act::Delete, "Del"));
+            bar.push(("load", pal().blue, false, Act::Open, "Put these settings on your account (Enter)"));
+            bar.push(("delete", pal().text, false, Act::Delete, "Del"));
         }
         if l.can_undo {
-            bar.push(("undo load", TEXT, false, Act::Undo, "Put your settings back how they were before the last load (U)"));
+            bar.push(("undo load", pal().text, false, Act::Undo, "Put your settings back how they were before the last load (U)"));
         }
         let foot = if bar.is_empty() { 0 } else { self.d(44.0) };
         let list = rect(a.x, a.y, a.w, a.h - foot);
@@ -1138,7 +1241,7 @@ impl Ui {
         for (i, r, k) in self.list(list, rows.len() + 1, h) {
             let w = r.w - 2 * m;
             let Some(s) = i.checked_sub(1).map(|i| &rows[i]) else {
-                self.cv.text("+ save my settings now", rect(m, r.y, w, h), self.d(14.0), Text, mix(BLUE, PAGE, k), Left);
+                self.cv.text("+ save my settings now", rect(m, r.y, w, h), self.d(14.0), Text, mix(pal().blue, pal().page, k), Left);
                 continue;
             };
             let date = chrono::NaiveDateTime::parse_from_str(&s.created, "%Y-%m-%dT%H:%M:%S").map(|d| d.format("%b %d, %H:%M").to_string());
@@ -1152,7 +1255,7 @@ impl Ui {
             if s.puuid != l.puuid {
                 under += &format!(", from {}", s.account);
             }
-            self.lines(m, r, w, (s.title(), if s.auto { DIM } else { TEXT }), (&under, DIM), k);
+            self.lines(m, r, w, (s.title(), if s.auto { pal().dim } else { pal().text }), (&under, pal().dim), k);
         }
         self.cv.clip(a);
         if foot > 0 {
@@ -1164,40 +1267,22 @@ impl Ui {
         let (h, m, size) = (self.d(48.0), self.d(M), self.d(14.0));
         for (i, r, k) in self.list(a, OPTIONS.len(), h) {
             let o = &OPTIONS[i];
-            let mut load = None;
             let (t, c) = match o.name {
-                _ if !o.flag.is_empty() => if self.flag(o.flag) { ("on".into(), BLUE) } else { ("off".into(), DIM) },
-                "Hotkey" if self.hotkey.failed.load(Ordering::SeqCst) => (format!("{} is taken", self.hotkey_label()), TEXT),
-                "Hotkey" => (self.hotkey_label().to_string(), TEXT),
-                _ => match (&self.update, &self.release) {
-                    (Update::Checking, _) => ("checking".into(), DIM),
-                    (Update::Downloading(p), _) => {
-                        load = Some(*p as f32);
-                        (format!("{:.0}%", p * 100.0), BLUE)
-                    }
-                    (Update::Done, _) => ("installed".into(), BLUE),
-                    (_, Some(n)) => (format!("get {}", n.tag), BLUE),
-                    _ if !self.update_note.is_empty() => (self.update_note.to_lowercase(), BLUE),
-                    _ => (format!("v{VERSION}"), DIM),
-                },
+                _ if !o.flag.is_empty() => if self.flag(o.flag) { ("on".into(), pal().blue) } else { ("off".into(), pal().dim) },
+                "Hotkey" if self.hotkey.failed.load(Ordering::SeqCst) => (format!("{} is taken", self.hotkey_label()), pal().text),
+                "Hotkey" => (self.hotkey_label().to_string(), pal().text),
+                "Look" => (pal().name.to_lowercase(), pal().blue),
+                _ => (String::new(), pal().dim),
             };
-            if let Some(p) = load {
-                self.cv.fill(rect(r.x, r.bottom() - self.d(4.0), (r.w as f32 * p) as i32, self.d(4.0)), mix(BLUE, PAGE, k));
-            }
             let w = self.cv.width(&t, size, Bold);
             let e = r.right() - m - w;
-            self.cv.text(&t, rect(e, r.y, w + 2, h), size, Bold, mix(c, PAGE, k), Left);
-            self.lines(m, r, e - m - self.d(8.0), (&o.name.to_lowercase(), TEXT), (&o.about.to_lowercase(), DIM), k);
+            self.cv.text(&t, rect(e, r.y, w + 2, h), size, Bold, mix(c, pal().page, k), Left);
+            let about = if o.name == "Look" { pal().about } else { o.about };
+            self.lines(m, r, e - m - self.d(8.0), (&o.name.to_lowercase(), pal().text), (&about.to_lowercase(), pal().dim), k);
         }
         let y = a.y + OPTIONS.len() as i32 * h + self.d(16.0) - self.scroll[self.ti()];
-        if let Some(n) = self.release.as_ref().map(|r| r.notes.clone()) {
-            let clean = |l: &str| l.trim_matches(|c: char| "#*-• ".contains(c)).replace("**", "").replace('`', "");
-            for (i, l) in n.lines().map(clean).filter(|l| !l.is_empty()).take(6).enumerate() {
-                self.small(m, y + i as i32 * self.d(20.0), a.w - 2 * m, &l, DIM);
-            }
-        } else if updater::from_checkout() {
-            self.small(m, y, a.w - 2 * m, "built from source: update with git pull", DARK);
-        }
+        let about = if updater::from_checkout() { "built from source: update with git pull" } else { "updates itself every time it starts" };
+        self.small(m, y, a.w - 2 * m, &format!("valset v{VERSION}, {about}"), pal().dark);
     }
 
     // ---- questions
@@ -1205,7 +1290,7 @@ impl Ui {
     fn draw_dialog(&mut self, w: i32, h: i32) {
         // the window behind it dims and comes back
         let dim = self.anim.glide_if("dim", self.dialog.is_some(), 20.0);
-        self.cv.tint(rect(0, 0, w, h), PAGE, 0.75 * dim);
+        self.cv.tint(rect(0, 0, w, h), pal().page, 0.75 * dim);
         if self.dialog.is_none() {
             return;
         }
@@ -1216,8 +1301,8 @@ impl Ui {
         let bh = self.d(26.0);
         let ch = pad * 2 + line * 2 + self.d(12.0) + bh + if load { line * 6 + self.d(8.0) } else { 0 };
         let r = rect((w - cw) / 2, (h - ch) / 2, cw, ch);
-        self.cv.fill(r, PAGE);
-        self.cv.outline(r, self.d(1.0).max(1), BLUE);
+        self.cv.fill(r, pal().page);
+        self.cv.outline(r, self.d(1.0).max(1), pal().blue);
         let (x0, iw) = (r.x + pad, cw - 2 * pad);
         let mut y = r.y + pad - self.d(4.0);
 
@@ -1225,10 +1310,10 @@ impl Ui {
         let mut parts = vec![];
         let mut typing = None;
         let (title, second, col) = match self.dialog.as_ref().unwrap() {
-            Dialog::Confirm { title, detail, .. } => (title.clone(), detail.clone(), DIM),
+            Dialog::Confirm { title, detail, .. } => (title.clone(), detail.clone(), pal().dim),
             Dialog::Input { title, hint, buf, .. } => {
                 typing = Some(buf.is_empty());
-                (title.clone(), if buf.is_empty() { hint.clone() } else { buf.clone() }, if buf.is_empty() { DARK } else { TEXT })
+                (title.clone(), if buf.is_empty() { hint.clone() } else { buf.clone() }, if buf.is_empty() { pal().dark } else { pal().text })
             }
             Dialog::Load { title, diff, on, .. } => {
                 let names = ["sensitivity", "crosshair", "keybinds", "audio", "general", "video"];
@@ -1236,14 +1321,14 @@ impl Ui {
                 parts.extend((0..6).map(|i| (names[i], on[i], changes(i))));
                 let any = (0..6).any(|i| changes(i).flatten().unwrap_or(0) > 0);
                 match diff {
-                    None => (title.clone(), "checking what would change...".into(), DIM),
-                    Some(Err(e)) => (title.clone(), format!("couldn't compare: {}", e.msg), TEXT),
-                    Some(Ok(_)) if any => (title.clone(), "backed up first, so you can undo".into(), DIM),
-                    Some(Ok(_)) => (title.clone(), "same as your settings now".into(), BLUE),
+                    None => (title.clone(), "checking what would change...".into(), pal().dim),
+                    Some(Err(e)) => (title.clone(), format!("couldn't compare: {}", e.msg), pal().text),
+                    Some(Ok(_)) if any => (title.clone(), "backed up first, so you can undo".into(), pal().dim),
+                    Some(Ok(_)) => (title.clone(), "same as your settings now".into(), pal().blue),
                 }
             }
         };
-        self.cv.text(&title, rect(x0, y, iw, line), self.d(16.0), Bold, TEXT, Left);
+        self.cv.text(&title, rect(x0, y, iw, line), self.d(16.0), Bold, pal().text, Left);
         y += line;
         let size = self.d(13.0);
         if let Some(empty) = typing {
@@ -1252,11 +1337,11 @@ impl Ui {
             while self.cv.width(shown, size, Text) > iw - self.d(28.0) && shown.chars().count() > 1 {
                 shown = &shown[shown.chars().next().map_or(0, char::len_utf8)..];
             }
-            let x = self.put(x0, y, line, "> ", 13.0, Text, BLUE);
+            let x = self.put(x0, y, line, "> ", 13.0, Text, pal().blue);
             let cursor = rect(x + if empty { 0 } else { self.cv.width(shown, size, Text) }, y + self.d(6.0), self.d(8.0), line - self.d(12.0));
-            self.cv.fill(cursor, BLUE);
+            self.cv.fill(cursor, pal().blue);
             self.cv.text(shown, rect(if empty { cursor.right() + self.d(6.0) } else { x }, y, iw, line), size, Text, col, Left);
-            self.cv.fill(rect(x0, y + line, iw, 1), EDGE);
+            self.cv.fill(rect(x0, y + line, iw, 1), pal().edge);
         } else {
             self.cv.text(&second, rect(x0, y, iw, line), size, Text, col, Left);
         }
@@ -1264,15 +1349,15 @@ impl Ui {
         for (i, (name, on, n)) in parts.into_iter().enumerate() {
             let pr = rect(x0 - self.d(8.0), y + i as i32 * line, iw + self.d(16.0), line);
             let hot = self.anim.glide_if(("parth", i), self.hot(pr), 24.0);
-            self.cv.tint(pr, 0xffffff, 0.06 * hot);
+            self.cv.tint(pr, pal().text, 0.06 * hot);
             let t = format!("[{}] {name}", if on { "x" } else { " " });
-            self.cv.text(&t, rect(x0, pr.y, iw, line), size, Text, if on { TEXT } else { DARK }, Left);
+            self.cv.text(&t, rect(x0, pr.y, iw, line), size, Text, if on { pal().text } else { pal().dark }, Left);
             let (t, c) = match n {
-                Some(Some(0)) => ("same".to_string(), DARK),
-                Some(Some(1)) => ("1 change".to_string(), BLUE),
-                Some(Some(n)) => (format!("{n} changes"), BLUE),
-                Some(None) => ("not saved".into(), DARK),
-                None => (String::new(), DARK),
+                Some(Some(0)) => ("same".to_string(), pal().dark),
+                Some(Some(1)) => ("1 change".to_string(), pal().blue),
+                Some(Some(n)) => (format!("{n} changes"), pal().blue),
+                Some(None) => ("not saved".into(), pal().dark),
+                None => (String::new(), pal().dark),
             };
             self.cv.text(&t, rect(x0, pr.y, iw, line), size, Text, c, Right);
             self.hit(pr, Act::Part(i), if on { "Click to leave this out" } else { "Click to load this too" });
@@ -1282,14 +1367,13 @@ impl Ui {
             Dialog::Confirm { act: Act::Delete, .. } => ("delete (y)", true),
             Dialog::Confirm { act: Act::Undo, .. } => ("undo", false),
             Dialog::Confirm { act: Act::Clear, .. } => ("clear", false),
-            Dialog::Confirm { act: Act::Open, .. } => ("install", false),
             Dialog::Confirm { .. } => ("yes", false),
             Dialog::Input { then: Then::Search, .. } => ("search", false),
             Dialog::Input { .. } => ("save", false),
             Dialog::Load { .. } => ("load", false),
         };
-        let c = if danger { TEXT } else { BLUE };
-        self.buttons(x0 + self.d(8.0), r.bottom() - pad - bh + self.d(4.0), &[(yes, c, true, Act::Yes, ""), ("cancel", TEXT, false, Act::No, "")]);
+        let c = if danger { pal().text } else { pal().blue };
+        self.buttons(x0 + self.d(8.0), r.bottom() - pad - bh + self.d(4.0), &[(yes, c, true, Act::Yes, ""), ("cancel", pal().text, false, Act::No, "")]);
     }
 
     // ---- start-up
@@ -1309,13 +1393,13 @@ impl Ui {
             let p = span(at, at + 0.3);
             if p > 0.0 {
                 let drop = lerp(-3.0 * s as f32, 0.0, p) as i32;
-                self.cv.fill(rect(x + cx * s, y + cy * s + drop, s, s), mix(PAGE, if last { BLUE } else { TEXT }, p));
+                self.cv.fill(rect(x + cx * s, y + cy * s + drop, s, s), mix(pal().page, if last { pal().blue } else { pal().text }, p));
             }
         }
         let n = (((t - 0.5) / 0.06).max(0.0) as usize).min(word.len());
-        let e = self.put(x + 5 * s + gap, y, 5 * s, &word[..n], size, Text, TEXT);
+        let e = self.put(x + 5 * s + gap, y, 5 * s, &word[..n], size, Text, pal().text);
         if t > 0.4 {
-            self.cv.fill(rect(e + self.d(4.0), y + s, self.d(4.0), 3 * s), BLUE);
+            self.cv.fill(rect(e + self.d(4.0), y + s, self.d(4.0), 3 * s), pal().blue);
         }
     }
 }

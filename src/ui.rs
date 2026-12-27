@@ -1,6 +1,7 @@
 //! The window's state and everything you can do in it. Screens are drawn in screens.rs.
 use crate::anim::Anim;
 use crate::demo::Demo;
+use crate::discord::{Discord, Status};
 use crate::gfx::*;
 use crate::images::Images;
 use crate::live::*;
@@ -14,15 +15,57 @@ use serde_json::{json, Value};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
-/// The whole look: light grey type on near-black, and one colour for what matters.
-pub const PAGE: Col = 0x0e0f10;
-pub const TEXT: Col = 0xd9d6cf;
-pub const DIM: Col = 0x85888e;
-pub const DARK: Col = 0x63666c;
-pub const LINE: Col = 0x222426;
-pub const EDGE: Col = 0x3a3c40;
-pub const SEL: Col = 0x1b2732;
-pub const BLUE: Col = 0x8cc7ff;
+/// One look: colours, the font and its size, and whether rows are striped. Mono is the original.
+pub struct Pal {
+    pub name: &'static str,
+    pub about: &'static str,
+    pub page: Col,
+    pub text: Col,
+    pub dim: Col,
+    pub dark: Col, // the least important; on a light page that's the lightest grey
+    pub line: Col,
+    pub edge: Col,
+    pub sel: Col,
+    pub blue: Col, // the accent, whatever colour it is; type in `page` must read on it
+    pub track: Col, // an empty bar
+    pub well: Col,  // a box a little apart from the page, and every other row when striped
+    pub font: &'static str,
+    pub bold: &'static str,
+    pub scale: f32, // text size against Mono's
+    pub stripes: bool,
+}
+const fn look(name: &'static str, about: &'static str, c: [Col; 10], font: (&'static str, &'static str, f32, bool)) -> Pal {
+    Pal {
+        name, about, page: c[0], text: c[1], dim: c[2], dark: c[3], line: c[4], edge: c[5], sel: c[6], blue: c[7], track: c[8], well: c[9],
+        font: font.0, bold: font.1, scale: font.2, stripes: font.3,
+    }
+}
+const MONO: (&str, &str, f32, bool) = ("Cascadia Mono", "Cascadia Mono SemiBold", 1.0, false);
+const SEGOE: (&str, &str, f32, bool) = ("Segoe UI", "Segoe UI Semibold", 1.1, true);
+const BAHN: (&str, &str, f32, bool) = ("Bahnschrift", "Bahnschrift SemiBold", 1.1, true);
+//                       page      text      dim       dark      line      edge      sel       accent    track     well
+pub static THEMES: [Pal; 6] = [
+    look("Mono", "The original: monospaced and quiet",
+        [0x0e0f10, 0xd9d6cf, 0x85888e, 0x63666c, 0x222426, 0x3a3c40, 0x1b2732, 0x8cc7ff, 0x2a2c2f, 0x1d1f21], MONO),
+    look("Clear", "Bigger, brighter type and striped rows",
+        [0x111315, 0xf3f3f1, 0xb3b7be, 0x8c9198, 0x272a2e, 0x41454b, 0x1d3247, 0x7cc4ff, 0x2c3035, 0x181b1e], SEGOE),
+    look("Contrast", "Black and white with yellow: the easiest to read",
+        [0x000000, 0xffffff, 0xd2d2d2, 0xa6a6a6, 0x333333, 0x5a5a5a, 0x3a3200, 0xffd84d, 0x2e2e2e, 0x141414], BAHN),
+    look("Paper", "Dark type on a light page",
+        [0xf3f1ec, 0x17181a, 0x55585e, 0x83868c, 0xd9d6cf, 0xb8b4ab, 0xd6e3f2, 0x1a62c4, 0xd6d3cc, 0xe8e5df], SEGOE),
+    look("Ember", "Warm and soft, easy at night",
+        [0x15110f, 0xefe5d9, 0xab9f93, 0x83786e, 0x2d2622, 0x4a4039, 0x3a2519, 0xff9a6b, 0x342c28, 0x1d1815], SEGOE),
+    look("Violet", "Purple, with a squarer font",
+        [0x0f0e16, 0xe7e3f5, 0xa7a3bf, 0x7f7b98, 0x252135, 0x3f3a56, 0x2a2147, 0xbca3ff, 0x2c2939, 0x17151f], BAHN),
+];
+static THEME: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The look in use.
+pub fn pal() -> &'static Pal {
+    &THEMES[THEME.load(std::sync::atomic::Ordering::Relaxed).min(THEMES.len() - 1)]
+}
+pub fn use_theme(name: &str) {
+    THEME.store(THEMES.iter().position(|t| t.name == name).unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+}
 
 /// ctrl, alt, shift, key, label
 const HOTKEYS: [(bool, bool, bool, u32, &str); 6] = [
@@ -64,6 +107,8 @@ pub enum Act {
     Yes,
     No,
     Skip,
+    Update, // try the update again
+    Loadout, // open or close the whole loadout of the player picked
 }
 
 pub struct Hit {
@@ -141,17 +186,21 @@ pub struct Ui {
     pub dialog: Option<Dialog>,
     pub release: Option<Release>,
     pub update: Update,
-    pub update_note: String,
     pub splash: Option<f64>, // when it started
     pub quit: bool,
     pub restart: bool,
+    pub hidden: bool, // closed to the tray
+    pub loadout: bool, // the details show the player's whole loadout
+    discord: Discord,
+    discord_shown: Option<Status>,
+    discord_since: (String, i64), // what the clock in your status counts from: the match, or the menus
     tx: Sender<Task>,
     rx: Receiver<Task>,
 }
 
 fn load_prefs() -> Value {
     let mut p = json!({
-        "v": 5, "show_skins": true, "animations": true, "auto_update": true, "hotkey_enabled": true, "splash": true, "tray": true,
+        "v": 5, "show_skins": true, "animations": true, "discord": true, "hotkey_enabled": true, "splash": true, "tray": true,
         "hotkey": {"ctrl": true, "alt": false, "shift": true, "vk": 0x44, "label": "Ctrl+Shift+D"},
     });
     let saved: Option<Value> =
@@ -200,19 +249,25 @@ impl Ui {
             dialog: None,
             release: None,
             update: Update::Idle,
-            update_note: String::new(),
             splash: None,
             quit: false,
             restart: false,
+            hidden: false,
+            loadout: false,
+            discord: Discord::start(),
+            discord_shown: None,
+            discord_since: (String::new(), 0),
             tx,
             rx,
         };
+        use_theme(ui.prefs["look"].as_str().unwrap_or(""));
         if ui.flag("splash") && ui.flag("animations") {
             ui.splash = Some(now());
         }
         ui.apply_hotkey();
-        if ui.demo.is_none() && ui.flag("auto_update") {
-            ui.check_update(false);
+        // every start looks for a newer version and installs it straight away
+        if ui.demo.is_none() && !updater::from_checkout() {
+            ui.update_now();
         }
         ui
     }
@@ -247,7 +302,8 @@ impl Ui {
     /// What the icon next to the clock should show. None: no icon.
     pub fn tray_score(&self) -> Option<Score> {
         if !self.flag("tray") {
-            return None;
+            // closed to the tray: there has to be an icon to bring it back
+            return self.hidden.then(|| Score { rr: None, tip: "valset: click to open".into() });
         }
         let s = self.view.session.as_ref();
         let rank = s.and_then(|s| s.rank.as_ref()).filter(|r| r.tier > 2).map(|r| format!("\n{}, {} RR", r.name, r.rr)).unwrap_or_default();
@@ -288,6 +344,7 @@ impl Ui {
             }
         }
         self.view = self.live.view();
+        self.refresh_discord();
         let gone = |b: &crate::tracker::Board, id: &str| !b.teams.iter().any(|t| t.players.iter().any(|p| p.puuid == id));
         if let Some(id) = &self.pick {
             if self.view.board.as_ref().is_none_or(|b| gone(b, id)) {
@@ -310,24 +367,83 @@ impl Ui {
         at.into_iter().map(|a| (a - t).max(0.01)).reduce(f64::min)
     }
 
+    // ---- your Discord status
+
+    /// What Discord should say you're doing. None: nothing, because it's off or the game is closed.
+    fn discord_status(&mut self) -> Option<Status> {
+        if !self.flag("discord") || self.demo.is_some() || !self.view.game_open {
+            return None;
+        }
+        let key = self.view.board.as_ref().map_or_else(|| "menus".to_string(), |b| b.mid.clone());
+        if self.discord_since.0 != key {
+            self.discord_since = (key, now() as i64);
+        }
+        let since = Some(self.discord_since.1);
+        let Some(b) = self.view.board.as_ref() else {
+            let s = self.view.session.as_ref();
+            let rank = s.and_then(|s| s.rank.as_ref()).filter(|r| r.tier > 2);
+            let mut state = rank.map(|r| format!("{}, {} RR", r.name, r.rr)).unwrap_or_default();
+            if let Some(rr) = s.filter(|s| !s.games.is_empty()).and_then(|s| s.rr) {
+                state += &format!("{}{rr:+} RR tonight", if state.is_empty() { "" } else { ", " });
+            }
+            return Some(Status {
+                details: "In the menus".into(),
+                state,
+                small: rank.and_then(|r| r.icon.clone()),
+                small_text: rank.map(|r| r.name.clone()).unwrap_or_default(),
+                since,
+                ..Default::default()
+            });
+        };
+        let me = b.teams.iter().flat_map(|t| &t.players).find(|p| p.me);
+        let agent = me.and_then(|p| p.agent.clone());
+        let side = match b.attack { Some(true) => "attack first", Some(false) => "defense first", None => "" };
+        let (details, mut state) = if b.phase == crate::riot::Phase::Select {
+            (format!("Agent select on {}", b.map), agent.as_ref().map_or("Picking".into(), |a| format!("Picking {a}")))
+        } else {
+            (format!("{} on {}", crate::tracker::queue_name(&b.queue), b.map), agent.as_ref().map_or(String::new(), |a| format!("As {a}")))
+        };
+        if !side.is_empty() {
+            state += &format!("{}{side}", if state.is_empty() { "" } else { ", " });
+        }
+        Some(Status {
+            details,
+            state,
+            image: b.map_icon.clone(),
+            image_text: b.map.clone(),
+            small: me.and_then(|p| p.agent_icon.clone()),
+            small_text: agent.unwrap_or_default(),
+            since,
+        })
+    }
+    /// Tell Discord, if anything changed.
+    pub fn refresh_discord(&mut self) {
+        let s = self.discord_status();
+        if s != self.discord_shown {
+            self.discord.set(s.clone());
+            self.discord_shown = s;
+        }
+    }
+
     // ---- updates
 
-    pub fn check_update(&mut self, force: bool) {
+    /// Look for a newer version and install it if there is one. Offline or GitHub busy: carry on
+    /// with this one, and try again next start.
+    fn update_now(&mut self) {
         self.update = Update::Checking;
-        self.bg(move || updater::check(force), move |ui, r| {
+        self.bg(move || updater::check(true), move |ui, r| {
             ui.update = Update::Idle;
-            match r {
-                Ok(Some(rel)) => {
-                    ui.say(Kind::Info, format!("{} is out. Install it in Options.", rel.tag));
-                    ui.release = Some(rel);
-                }
-                Ok(None) => ui.update_note = "Newest version".into(),
-                Err(e) if force => ui.say(Kind::Error, e.msg),
-                Err(_) => {}
+            if let Ok(Some(rel)) = r {
+                ui.say(Kind::Info, format!("Updating to {}. valset restarts by itself.", rel.tag));
+                ui.release = Some(rel);
+                ui.install_update();
             }
         });
     }
-    fn install_update(&mut self) {
+    pub fn install_update(&mut self) {
+        if !matches!(self.update, Update::Idle) {
+            return;
+        }
         let Some(rel) = self.release.clone() else { return };
         self.update = Update::Downloading(0.0);
         let tx = self.tx.clone();
@@ -444,6 +560,8 @@ impl Ui {
                 self.live.refresh_session();
                 self.say(Kind::Info, "Refreshing");
             }
+            Act::Update => self.install_update(),
+            Act::Loadout => self.loadout = !self.loadout,
             Act::Skip => {
                 if let Some(d) = self.demo.clone() {
                     spawn(move || d.skip());
@@ -578,7 +696,6 @@ impl Ui {
                     }
                 }
                 Act::Undo => self.run_save("Undoing", saves::do_undo),
-                Act::Open => self.install_update(),
                 _ => {}
             },
             Some(Dialog::Input { buf, then, .. }) => match then {
@@ -697,6 +814,7 @@ impl Ui {
             Key::Esc => self.pick = None,
             Key::Char('r') if ids.is_empty() => self.act(Act::Refresh),
             Key::Char('n') => self.act(Act::Note),
+            Key::Char('l') => self.act(Act::Loadout),
             Key::Char('t') => self.act(Act::Tag("")),
             Key::Char('d') => {
                 if self.view.board.as_ref().is_some_and(|b| b.phase == crate::riot::Phase::Select) {
@@ -744,8 +862,17 @@ fn toggle(ui: &mut Ui, k: &str) {
     ui.set_pref(k, json!(v));
 }
 pub const OPTIONS: [OptionRow; 8] = [
+    OptionRow { name: "Look", about: "Click for another: colours, font and text size", flag: "", run: |ui| {
+        let i = THEMES.iter().position(|t| t.name == pal().name).map_or(0, |i| (i + 1) % THEMES.len());
+        use_theme(THEMES[i].name);
+        ui.set_pref("look", json!(THEMES[i].name));
+    } },
     OptionRow { name: "Animations", about: "Smooth movement everywhere", flag: "animations", run: |ui| toggle(ui, "animations") },
     OptionRow { name: "Gun skins", about: "Show everyone's Vandal and Phantom", flag: "show_skins", run: |ui| toggle(ui, "show_skins") },
+    OptionRow { name: "Discord status", about: "Shows your map and agent on your Discord profile", flag: "discord", run: |ui| {
+        toggle(ui, "discord");
+        ui.refresh_discord();
+    } },
     OptionRow { name: "Tray score", about: "Tonight's RR next to the clock while valset is open", flag: "tray", run: |ui| toggle(ui, "tray") },
     OptionRow { name: "Startup animation", about: "Plays when valset opens, any key skips it", flag: "splash", run: |ui| toggle(ui, "splash") },
     OptionRow { name: "Dodge hotkey", about: "Press it twice in agent select to leave the match", flag: "hotkey_enabled", run: |ui| {
@@ -757,14 +884,5 @@ pub const OPTIONS: [OptionRow; 8] = [
         let (ctrl, alt, shift, vk, label) = HOTKEYS[i];
         ui.set_pref("hotkey", json!({"ctrl": ctrl, "alt": alt, "shift": shift, "vk": vk, "label": label}));
         ui.apply_hotkey();
-    } },
-    OptionRow { name: "Check for updates", about: "Looks for a new version when valset starts", flag: "auto_update", run: |ui| toggle(ui, "auto_update") },
-    OptionRow { name: "Update", about: "Click to check now", flag: "", run: |ui| match (&ui.update, &ui.release) {
-        (Update::Idle, Some(r)) => {
-            let title = format!("Install {}?", r.tag);
-            ui.confirm(title, "valset restarts by itself", Key::Enter, Act::Open);
-        }
-        (Update::Idle, None) => ui.check_update(true),
-        _ => {}
     } },
 ];

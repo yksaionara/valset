@@ -1,7 +1,7 @@
 //! Tonight's RR in an icon next to the clock, with the whole score on hover. It's there while
 //! valset is open; a click brings the window back.
 use crate::gfx::Col;
-use crate::ui::{BLUE, PAGE, TEXT};
+use crate::ui::pal;
 use crate::util::wide;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -27,7 +27,7 @@ const MINUS: [u8; 5] = [0, 0, 7, 0, 0];
 
 /// The icon's pixels: the number on a blue block, or a light one when you're down.
 pub fn paint(rr: i64, size: i32) -> Vec<Col> {
-    let (bg, fg) = if rr < 0 { (TEXT, PAGE) } else { (BLUE, PAGE) };
+    let (bg, fg) = if rr < 0 { (pal().text, pal().page) } else { (pal().blue, pal().page) };
     let mut px = vec![bg; (size * size) as usize];
     let sign = match rr { 0 => None, n if n > 0 => Some(PLUS), _ => Some(MINUS) };
     let digits = rr.abs().min(999).to_string();
@@ -101,6 +101,20 @@ impl Tray {
             Shell_NotifyIconW(NIM_DELETE, &Self::data(hwnd));
         }
     }
+    /// A Windows notification from the icon, which has to be there already.
+    pub unsafe fn notify(&self, hwnd: HWND, title: &str, text: &str) {
+        if self.shown.is_none() {
+            return;
+        }
+        let mut d = Self::data(hwnd);
+        d.uFlags = NIF_INFO;
+        d.dwInfoFlags = NIIF_INFO;
+        let (t, b) = (wide(title), wide(text));
+        let (nt, nb) = (t.len().min(d.szInfoTitle.len() - 1), b.len().min(d.szInfo.len() - 1));
+        d.szInfoTitle[..nt].copy_from_slice(&t[..nt]);
+        d.szInfo[..nb].copy_from_slice(&b[..nb]);
+        Shell_NotifyIconW(NIM_MODIFY, &d);
+    }
     /// Explorer restarted and lost every icon: the next `set` adds it again.
     pub fn lost(&mut self) {
         self.shown = None;
@@ -116,7 +130,7 @@ mod tests {
         for size in [16, 20, 24, 32] {
             for rr in [0, 7, 22, -18, 104, -999, 5000] {
                 let px = paint(rr, size);
-                let ink = |x: i32, y: i32| px[(y * size + x) as usize] == PAGE;
+                let ink = |x: i32, y: i32| px[(y * size + x) as usize] == pal().page;
                 let used = (0..size * size).filter(|i| ink(i % size, i / size)).count();
                 assert!(used > 6, "{rr} at {size} is empty");
                 assert!((0..size).all(|i| !ink(i, 0) && !ink(i, size - 1)), "{rr} at {size} touches the top or bottom");

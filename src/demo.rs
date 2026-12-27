@@ -357,6 +357,8 @@ impl Api for DemoApi {
                 agent: if game || now() - w.since > s.lock { s.agent.clone() } else { String::new() },
                 incognito: p.is_some_and(|p| p.9 == "incognito"),
                 level: p.map(|p| p.4).or(Some(166)).filter(|l| *l > 0),
+                mastery: Some(1 + s.id.len() as i64 * 3 % 25),
+                ..Default::default()
             }
         };
         Ok(Some(Current {
@@ -394,10 +396,10 @@ impl Api for DemoApi {
             Some(p) if p.1 > 0 => {
                 let games = 24 + p.4 % 20;
                 let wins = (games as f64 * (0.5 + (p.5 - 1.0) * 0.18).clamp(0.3, 0.7)) as i64;
-                Mmr { tier: p.1, rr: p.2, peak: p.3, wins, games, shields: if p.1 % 3 == 0 { 2 } else { 0 } }
+                Mmr { tier: p.1, rr: p.2, peak: p.3, wins, games, career: games + p.4 * 9, shields: if p.1 % 3 == 0 { 2 } else { 0 } }
             }
             Some(p) => Mmr { peak: p.3, ..Default::default() },
-            None => Mmr { tier: my_tier, rr: my_rr, peak: my_tier.max(15), wins: 22, games: 41, shields: 0 },
+            None => Mmr { tier: my_tier, rr: my_rr, peak: my_tier.max(15), wins: 22, games: 41, career: 400, shields: 0 },
         }))
     }
     fn history(&self, id: &str, from: usize, n: usize) -> R<Vec<Hist>> {

@@ -70,7 +70,7 @@ pub struct Canvas {
     bmp: HBITMAP,
     first_bmp: HGDIOBJ,
     bits: *mut u32,
-    fonts: RefCell<HashMap<(Face, i32), HFONT>>,
+    fonts: RefCell<HashMap<(Face, i32, &'static str), HFONT>>,
     pending: Cell<bool>, // GDI batches its drawing; flush before touching pixels directly
     clip: Cell<Rect>,
 }
@@ -216,7 +216,7 @@ impl Canvas {
     /// The logo with squares of `s` pixels, faded by `a`.
     pub fn logo(&self, x: i32, y: i32, s: i32, a: f32) {
         for (i, (cx, cy)) in LOGO.into_iter().enumerate() {
-            let c = if i + 1 == LOGO.len() { crate::ui::BLUE } else { crate::ui::TEXT };
+            let c = if i + 1 == LOGO.len() { crate::ui::pal().blue } else { crate::ui::pal().text };
             self.tint(rect(x + cx * s, y + cy * s, s, s), c, a);
         }
     }
@@ -256,7 +256,13 @@ impl Canvas {
 
     // ---- text
 
+    /// Sizes are Mono's; other looks draw a little bigger.
+    fn scaled(size: i32) -> i32 {
+        (size as f32 * crate::ui::pal().scale).round() as i32
+    }
     fn font(&self, face: Face, size: i32) {
+        let look = crate::ui::pal();
+        let size = Self::scaled(size);
         let mut fonts = self.fonts.borrow_mut();
         if fonts.len() > 60 {
             unsafe {
@@ -264,26 +270,27 @@ impl Canvas {
                 fonts.drain().for_each(|(_, f)| { DeleteObject(f as HGDIOBJ); });
             }
         }
-        let f = *fonts.entry((face, size)).or_insert_with(|| {
+        let f = *fonts.entry((face, size, look.name)).or_insert_with(|| {
             let (name, weight) = match face {
-                Face::Text => ("Cascadia Mono", 400),
-                Face::Bold => ("Cascadia Mono SemiBold", 600),
+                Face::Text => (look.font, 400),
+                Face::Bold => (look.bold, 600),
             };
             let make = |name: &str| unsafe {
                 CreateFontW(-size, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as _, OUT_DEFAULT_PRECIS as _,
                             CLIP_DEFAULT_PRECIS as _, CLEARTYPE_QUALITY as _, 0, wide(name).as_ptr())
             };
             let f = make(name);
-            // Windows 10 may not have it, and would quietly pick a font that isn't monospaced
+            // Windows 10 may not have it, and would quietly pick some other font
             let mut got = [0u16; 64];
             let n = unsafe {
                 SelectObject(self.dc, f as HGDIOBJ);
                 GetTextFaceW(self.dc, 64, got.as_mut_ptr())
             };
-            if String::from_utf16_lossy(&got[..n.max(0) as usize]).starts_with("Cascadia") {
+            let family = name.split(' ').next().unwrap_or(name);
+            if String::from_utf16_lossy(&got[..n.max(0) as usize]).starts_with(family) {
                 return f;
             }
-            let other = make("Consolas");
+            let other = make(if family == "Cascadia" { "Consolas" } else { "Segoe UI" });
             unsafe {
                 SelectObject(self.dc, other as HGDIOBJ);
                 DeleteObject(f as HGDIOBJ);

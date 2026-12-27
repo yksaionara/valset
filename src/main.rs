@@ -4,6 +4,7 @@
 mod anim;
 mod cli;
 mod demo;
+mod discord;
 mod fill;
 mod gfx;
 mod images;
@@ -41,6 +42,9 @@ const TIMER: usize = 1;
 thread_local!(static TRAY: RefCell<tray::Tray> = RefCell::new(tray::Tray::default()));
 thread_local!(static TASKBAR: Cell<u32> = const { Cell::new(0) }); // Explorer sends this when it (re)starts
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_SHOW: u32 = 0x8003; // WM_APP + 3: another copy was started, so this one shows itself
+const MENU_OPEN: usize = 1;
+const MENU_QUIT: usize = 2;
 
 /// Run `f` on the window's state. None if there is none yet, or if Windows called back into us
 /// while it was already in use.
@@ -85,6 +89,14 @@ fn window(demo: bool, hold: bool) -> i32 {
         };
         RegisterClassW(&wc);
         let title = wide(if demo { "valset demo" } else { "valset" });
+        // already running, maybe in the tray: bring that one up instead of a second window
+        if !demo {
+            let other = FindWindowW(class.as_ptr(), title.as_ptr());
+            if !other.is_null() {
+                PostMessageW(other, WM_SHOW, 0, 0);
+                return 0;
+            }
+        }
         let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), STYLE, CW_USEDEFAULT, CW_USEDEFAULT,
                                    screens::W, screens::H, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null());
         if hwnd.is_null() {
@@ -122,7 +134,7 @@ unsafe fn frames(hwnd: HWND) {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
-        if !MOVING.replace(false) || IsIconic(hwnd) != 0 {
+        if !MOVING.replace(false) || IsIconic(hwnd) != 0 || IsWindowVisible(hwnd) == 0 {
             WaitMessage();
             continue;
         }
@@ -200,6 +212,35 @@ unsafe fn changed(hwnd: HWND) {
     }
 }
 
+/// Back from the tray, or to the front.
+unsafe fn show(hwnd: HWND) {
+    ShowWindow(hwnd, if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW });
+    SetForegroundWindow(hwnd);
+    with(|u| u.hidden = false);
+    tray(hwnd); // the icon goes again if it's off in Options
+    changed(hwnd);
+}
+
+/// The menu on the icon next to the clock.
+unsafe fn tray_menu(hwnd: HWND) {
+    let m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, MENU_OPEN, wide("Open valset").as_ptr());
+    AppendMenuW(m, MF_STRING, MENU_QUIT, wide("Quit").as_ptr());
+    let mut p: POINT = std::mem::zeroed();
+    GetCursorPos(&mut p);
+    SetForegroundWindow(hwnd); // or the menu won't close when clicking elsewhere
+    let pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, p.x, p.y, 0, hwnd, std::ptr::null());
+    DestroyMenu(m);
+    match pick as usize {
+        MENU_OPEN => show(hwnd),
+        MENU_QUIT => {
+            with(|u| u.quit = true);
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+        _ => {}
+    }
+}
+
 /// Bring the icon next to the clock up to date.
 unsafe fn tray(hwnd: HWND) {
     let Some(score) = with(|u| u.tray_score()) else { return };
@@ -252,12 +293,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         tray::WM_TRAY => {
-            if matches!(lp as u32, WM_LBUTTONUP | WM_RBUTTONUP) {
-                if IsIconic(hwnd) != 0 {
-                    ShowWindow(hwnd, SW_RESTORE);
-                }
-                SetForegroundWindow(hwnd);
+            match lp as u32 {
+                WM_LBUTTONUP => show(hwnd),
+                WM_RBUTTONUP => tray_menu(hwnd),
+                _ => {}
             }
+            0
+        }
+        WM_SHOW => {
+            show(hwnd);
             0
         }
         m if m != 0 && m == TASKBAR.get() => {
@@ -340,6 +384,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_CLOSE => {
             remember_place(hwnd);
+            // the X only hides it; Quit on the tray icon, q, or an update really closes it
+            if with(|u| u.quit) != Some(true) {
+                ShowWindow(hwnd, SW_HIDE);
+                with(|u| u.hidden = true);
+                tray(hwnd);
+                TRAY.with(|t| {
+                    if let Ok(t) = t.try_borrow() {
+                        t.notify(hwnd, "valset is in the system tray", "It keeps tracking your matches. Click the icon to open it, right-click it to quit.");
+                    }
+                });
+                return 0;
+            }
             DestroyWindow(hwnd);
             0
         }

@@ -6,7 +6,7 @@ use crate::util::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const FORM: usize = 3; // the newest games: shown as W and L
-pub const RECENT: usize = 10; // ranked games loaded for everyone before the rest of the act
+pub const RECENT: usize = 15; // ranked games K/D and HS% come from: about what Riot lets us download in agent select
 // possible win trader: died TRADE_DIFF or more times over their kills in this many losses, out of
 // their last FORM games or out of all RECENT
 const TRADE_DIFF: i64 = 10;
@@ -63,7 +63,7 @@ impl Game {
     }
 }
 
-fn pct(a: i64, b: i64) -> Option<i64> {
+pub fn pct(a: i64, b: i64) -> Option<i64> {
     (b > 0).then(|| (100.0 * a as f64 / b as f64).round() as i64)
 }
 
@@ -103,6 +103,7 @@ pub struct Recent {
     pub games: Vec<Game>,
     pub mates: HashSet<String>,
     pub main: Option<String>,
+    pub full: bool, // all RECENT are in (or all they have): K/D and HS% only show then, so they never change
 }
 
 /// Everything they did in their ranked games this act, as far as it's been loaded.
@@ -172,8 +173,8 @@ impl Prof {
         use crate::fill::News::*;
         match n {
             Mates(m) => self.mates.extend(m),
-            // a download that failed never leaves fewer games than before
-            Stats(s) if self.stats.as_ref().is_none_or(|old| s.games.len() >= old.games.len()) => self.stats = Some(s),
+            // a download that failed never leaves fewer games than before, but the full set always counts
+            Stats(s) if self.stats.as_ref().is_none_or(|old| s.games.len() >= old.games.len() || s.full && !old.full) => self.stats = Some(s),
             Stats(_) => {}
             Act(a) => self.act = Some(a),
         }
@@ -215,7 +216,8 @@ pub fn brink(m: &Mmr) -> Option<Brink> {
 pub enum Flag {
     Hot(usize),
     Cold(usize),
-    Smurf,
+    /// why, for the hover
+    Smurf(String),
     Trader { worst: i64, games: usize },
     Main { agent: String, icon: Option<String> },
 }
@@ -245,16 +247,69 @@ pub struct Player {
     pub peak: Option<Rank>,
     pub wr: Option<i64>,
     pub games: i64,
+    pub career: i64, // ranked games ever; 0: not known
     pub kd: Option<f64>,
     pub hs: Option<i64>,
-    pub act: Option<Tally>, // what K/D and HS% come from; None: the games in `recent`
+    pub act: Option<Tally>, // their whole act so far, shown on hover; K/D and HS% are the games in `recent`
     pub recent: Vec<Game>,
     pub main: Option<String>,
     pub party: Option<(usize, usize)>, // number on this board, size
     pub skins: Vec<Skin>,
+    pub gear: Gear,
+    pub mastery: Option<i64>,
     pub memo: Memo,
     pub flags: Vec<Flag>,
 }
+/// A player's whole loadout, for the loadout view: names and pictures, ready to draw.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Gear {
+    pub guns: Vec<Gun>, // sidearms first, the way the buy menu goes
+    pub sprays: Vec<(String, Option<String>)>,
+    pub card: Option<(String, Option<String>)>,
+}
+#[derive(Clone, PartialEq, Debug)]
+pub struct Gun {
+    pub weapon: String,
+    pub skin: String,
+    pub icon: Option<String>,
+    pub plain: bool,
+    pub buddy: Option<(String, Option<String>)>,
+}
+
+/// The buy menu's order; anything new goes at the end.
+const GUN_ORDER: [&str; 20] = [
+    "Classic", "Shorty", "Frenzy", "Ghost", "Bandit", "Sheriff", "Stinger", "Spectre", "Bucky", "Judge",
+    "Bulldog", "Guardian", "Phantom", "Vandal", "Marshal", "Outlaw", "Operator", "Ares", "Odin", "Melee",
+];
+
+fn gear(s: Option<&Skins>, card: Option<&String>, t: &Tables) -> Gear {
+    let item = |m: &HashMap<String, crate::tables::Item>, id: &String| m.get(id).map(|i| (i.name.clone(), i.icon.clone()));
+    let mut out = Gear { card: card.and_then(|c| item(&t.cards, c)), ..Default::default() };
+    let Some(s) = s else { return out };
+    for (weapon, skin) in s.iter().filter(|(k, _)| !k.contains(':')) {
+        let Some(w) = t.weapons.get(weapon) else { continue };
+        let k = t.skins.get(skin);
+        let plain = k.is_none_or(|k| k.name.starts_with("Standard") || k.name == "Random Favorite Skin" || k.icon.is_none());
+        out.guns.push(Gun {
+            weapon: w.name.clone(),
+            skin: match k {
+                Some(k) if k.name == "Random Favorite Skin" => format!("{}: a random favorite", w.name),
+                Some(k) if !plain => k.name.clone(),
+                _ => format!("Default {}", w.name),
+            },
+            icon: if plain { w.icon.clone() } else { k.and_then(|k| k.icon.clone()) },
+            plain,
+            buddy: s.get(&format!("{BUDDY_KEY}{weapon}")).and_then(|b| item(&t.buddies, b)),
+        });
+    }
+    let at = |g: &Gun| GUN_ORDER.iter().position(|n| *n == g.weapon).unwrap_or(GUN_ORDER.len());
+    out.guns.sort_by(|a, b| at(a).cmp(&at(b)).then(a.weapon.cmp(&b.weapon)));
+    let mut sprays: Vec<(&String, &String)> = s.iter().filter(|(k, _)| k.starts_with(SPRAY_KEY)).collect();
+    sprays.sort();
+    out.sprays = sprays.into_iter().filter_map(|(_, x)| item(&t.sprays, x)).collect();
+    out
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Side {
     pub mine: bool,
@@ -270,6 +325,7 @@ pub struct Board {
     pub queue: String,
     pub teams: Vec<Side>,
     pub edge: Option<i64>,
+    pub attack: Option<bool>, // your team starts on attack: Red does
 }
 
 /// puuid -> (group, size). Teammates are linked when the Riot Client reports them in the same
@@ -344,10 +400,8 @@ fn flags(p: &Player, t: &Tables) -> Vec<Flag> {
     } else if form.len() == FORM && wins == 0 {
         out.push(Flag::Cold(FORM));
     }
-    let tier = p.rank.as_ref().map_or(0, |r| r.tier);
-    let sharp = p.kd.unwrap_or(0.0) >= 1.5 && p.hs.unwrap_or(0) >= 30;
-    if p.level.is_some_and(|l| l > 0 && (l <= 50 && tier >= 18 || l <= 60 && sharp)) {
-        out.push(Flag::Smurf);
+    if let Some(why) = smurf(p, t) {
+        out.push(Flag::Smurf(why));
     }
     let bad = |v: &[Game]| v.iter().filter(|g| !g.won && g.d - g.k >= TRADE_DIFF).map(|g| g.d - g.k).collect::<Vec<i64>>();
     let thrown = bad(&p.recent);
@@ -360,6 +414,65 @@ fn flags(p: &Player, t: &Tables) -> Vec<Flag> {
         }
     }
     out
+}
+
+/// A new account that plays too well for one. It takes a sign the account is new (low level, or
+/// few ranked games ever) and enough signs they're too good for it: a high rank, winning a lot
+/// this act, or strong recent games. Fewer are needed the newer the account. Some(why) if so.
+fn smurf(p: &Player, t: &Tables) -> Option<String> {
+    let level = p.level.filter(|l| *l > 0); // 0: hidden
+    // a high level account that skipped ranked isn't new; only trust the count below that
+    let career = (p.career > 0 && level.is_none_or(|l| l <= 100)).then_some(p.career);
+    let very = level.is_some_and(|l| l <= 30) || career.is_some_and(|c| c < 40);
+    if !very && !level.is_some_and(|l| l <= 60) && !career.is_some_and(|c| c < 100) {
+        return None;
+    }
+    let mut why = vec![];
+    if let Some(l) = level.filter(|l| *l <= 60) {
+        why.push(format!("level {l}"));
+    }
+    if let Some(c) = career.filter(|c| *c < 100) {
+        why.push(format!("{c} ranked games ever"));
+    }
+    let mut points = 0;
+    let tier = p.rank.as_ref().map_or(0, |r| r.tier);
+    // Diamond is 18, Ascendant 21
+    let high = (tier >= 18) as i32 + (tier >= 21) as i32 + (very && tier >= 15) as i32;
+    if high > 0 {
+        points += high;
+        why.push(t.tier_name(tier));
+    }
+    if let Some(wr) = p.wr.filter(|_| p.games >= 8) {
+        let w = (wr >= 65) as i32 + (wr >= 75) as i32;
+        if w > 0 {
+            points += w;
+            why.push(format!("won {wr}% of {} this act", p.games));
+        }
+    }
+    // fifteen games is enough to tell, three isn't
+    if p.recent.len() >= 5 {
+        let n = p.recent.len();
+        let kd = p.kd.unwrap_or(0.0);
+        let acs = p.recent.iter().map(|g| g.acs).sum::<i64>() / n as i64;
+        let mut good = vec![];
+        let k = (kd >= 1.4) as i32 + (kd >= 1.8) as i32;
+        if k > 0 {
+            points += k;
+            good.push(format!("{kd:.2} k/d"));
+        }
+        if let Some(hs) = p.hs.filter(|h| *h >= 28) {
+            points += 1;
+            good.push(format!("{hs}% hs"));
+        }
+        if acs >= 250 {
+            points += 1;
+            good.push(format!("{acs} acs"));
+        }
+        if !good.is_empty() {
+            why.push(format!("{} in their last {n}", good.join(", ")));
+        }
+    }
+    (points >= if very { 2 } else { 3 }).then(|| why.join(", "))
 }
 
 /// Rough strength of one player for the team edge: rank first, then K/D and win rate.
@@ -420,10 +533,11 @@ pub fn board(s: &Snap, t: &Tables, memo: impl Fn(&str) -> Memo) -> Board {
             let m = prof.mmr.clone().flatten();
             let agent = t.agent(&p.agent);
             let hidden = p.incognito && !me;
+            // K/D and HS% are their last RECENT games, shown once all are in and fixed for the match;
+            // the whole act is only shown on hover, since it takes minutes to add up
             let mut st = prof.stats.clone().unwrap_or_default();
-            if let Some(a) = prof.act.filter(|a| a.k + a.d > 0) {
-                st.kd = Some(a.k as f64 / a.d.max(1) as f64);
-                st.hs = pct(a.head, a.hits).or(st.hs);
+            if !st.full {
+                (st.kd, st.hs) = (None, None);
             }
             let mut row = Player {
                 puuid: p.puuid.clone(),
@@ -438,13 +552,14 @@ pub fn board(s: &Snap, t: &Tables, memo: impl Fn(&str) -> Memo) -> Board {
                 agent_icon: agent.and_then(|a| a.icon.clone()),
                 level: p.level,
                 loading: prof.mmr.is_none(),
-                stats_loading: prof.stats.is_none(),
+                stats_loading: !prof.stats.as_ref().is_some_and(|s| s.full),
                 rank: m.as_ref().map(|m| rank(t, m.tier, m.rr)),
                 brink: m.as_ref().and_then(brink),
                 shields: m.as_ref().map_or(0, |m| m.shields),
                 peak: m.as_ref().map(|m| rank(t, m.peak, 0)),
                 wr: m.as_ref().and_then(|m| pct(m.wins, m.games)),
                 games: m.as_ref().map_or(0, |m| m.games),
+                career: m.as_ref().map_or(0, |m| m.career),
                 kd: st.kd,
                 hs: st.hs,
                 act: prof.act.filter(|a| a.k + a.d > 0),
@@ -452,6 +567,8 @@ pub fn board(s: &Snap, t: &Tables, memo: impl Fn(&str) -> Memo) -> Board {
                 main: st.main,
                 party: groups.get(&p.puuid).copied(),
                 skins: s.loadouts.get(&p.puuid).map_or_else(|| skin_list(&Skins::new(), t), |x| skin_list(x, t)),
+                gear: gear(s.loadouts.get(&p.puuid), p.card.as_ref(), t),
+                mastery: p.mastery,
                 memo: if me { Memo::default() } else { memo(&p.puuid) },
                 flags: vec![],
             };
@@ -483,6 +600,7 @@ pub fn board(s: &Snap, t: &Tables, memo: impl Fn(&str) -> Memo) -> Board {
         map_icon: t.maps.get(&s.cur.map_id).and_then(|m| m.icon.clone()),
         queue: s.cur.queue.clone(),
         edge: team_edge(&teams),
+        attack: my_team.as_deref().map(|t| t.eq_ignore_ascii_case("red")),
         teams,
     }
 }
@@ -660,9 +778,32 @@ mod tests {
         let mut long = vec![game(true, 20, 10); 3];
         long.extend(vec![game(false, 14, 15); 7]);
         assert_eq!(flags(&player(long, 200, 14, 1.0, 20), &t), [Flag::Hot(3)]);
-        assert_eq!(flags(&player(vec![], 23, 19, 1.0, 20), &t), [Flag::Smurf]);
-        assert_eq!(flags(&player(vec![], 58, 12, 1.6, 31), &t), [Flag::Smurf]);
-        assert!(flags(&player(vec![], 58, 19, 1.0, 20), &t).is_empty());
+    }
+
+    #[test]
+    fn smurfs() {
+        let t = Tables::default();
+        let is = |p: &Player| flags(p, &t).iter().any(|f| matches!(f, Flag::Smurf(_)));
+        // won some, lost some, so no streak; 300 acs
+        let ten = |k, d| (0..10).map(|i| Game { won: i % 2 == 0, k, d, acs: 300, ..Default::default() }).collect::<Vec<_>>();
+        // level 23 and Diamond already
+        assert!(is(&player(vec![], 23, 19, 1.0, 20)));
+        // level 23 in Gold with ordinary games is just a new player
+        assert!(!is(&player(ten(15, 15), 23, 12, 1.0, 20)));
+        // level 58 in Gold, but far too good lately
+        assert!(is(&player(ten(19, 10), 58, 12, 1.9, 31)));
+        // level 58 in Diamond, playing like Diamond
+        assert!(!is(&player(vec![], 58, 19, 1.0, 20)));
+        // level 200 isn't new, however well they play
+        assert!(!is(&player(ten(20, 10), 200, 21, 2.0, 35)));
+        // hidden level, but 30 ranked games ever and Ascendant
+        let mut p = player(vec![], 0, 21, 1.0, 20);
+        p.career = 30;
+        assert!(is(&p));
+        // the hover says why
+        let p = player(ten(19, 10), 58, 12, 1.9, 31);
+        let why = flags(&p, &t).into_iter().find_map(|f| if let Flag::Smurf(w) = f { Some(w) } else { None }).unwrap();
+        assert!(why.starts_with("level 58") && why.contains("1.90 k/d, 31% hs, 300 acs in their last 10"), "{why}");
     }
 
     #[test]
