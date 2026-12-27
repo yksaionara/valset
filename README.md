@@ -14,7 +14,12 @@ A live VALORANT match tracker plus a settings saver, in one small window made to
 - **Tray score:** tonight's RR next to the clock.
 - **Dodge:** a button in agent select, plus a hotkey that works from inside the game.
 - **Settings saves:** save and load your settings per Riot account, without opening, closing and reopening the game. Before a load it shows exactly what would change.
-- **Updates itself** from this repo's releases. It asks before installing.
+- **Updates itself** from this repo's releases, every time it starts.
+- **Looks:** six to pick from in Options, from the original monospaced one to big, high-contrast type.
+- **Whole loadouts:** pick a player and press **L** (or click **loadout**) for every gun's skin and buddy, their card and sprays.
+- **Agent mastery and side:** each agent picture has the player's mastery level in its corner, and the top bar says whether your team starts on attack or defense.
+- **Discord status:** your map, agent and rank on your Discord profile (turn it off in Options).
+- **Closes to the tray:** the X keeps it running next to the clock; right-click the icon to quit.
 - **Demo mode:** `valset demo` runs the whole screen on a simulated match, so you can look around without a game running.
 
 > **Beta.** It works, but it isn't perfect yet. valset backs up the account before every load, and **Undo the last load** puts it back.
@@ -46,7 +51,7 @@ The window has one size, picked so all ten players and one player's details fit 
 
 Your team is on top, the enemy team under it. Every row has the player's agent, name, rank, RR, K/D, headshot %, win %, whether they won or lost their last 3 ranked games (newest first), and their Vandal and Phantom. Default guns are grey.
 
-K/D, headshot % and win % are for their **whole act** (or their last 10 ranked games, if they've played fewer this act). Riot has no act total for K/D and headshots, so valset adds up their games one by one: the last 3 first, then everyone's last 10, then the rest. Riot limits how fast that can go, so a lobby of players you've never met can take 20 minutes or more. Hover a number to see how many games it's from. Players you've met before load faster. Blue numbers are good, grey ones are bad. Your own name is blue.
+K/D and headshot % are from their **last 15 ranked games**, and win % is for their whole act. Riot has no total for K/D and headshots, so valset downloads each game: 15 is about what fits in agent select for your team, and by the first rounds for the enemy. The numbers show once all 15 are in and don't change after that. Their whole act keeps adding up in the background: hover K/D or headshot % to see it. Players you've met before load faster. Blue numbers are good, grey ones are bad. Your own name is blue.
 
 The bottom of the window shows everything about one player: rank progress, last matches, how many of their last 10 they won, the names of their skins, and buttons to write a note or mark them. That's you until you **click a player**. **Hover** anything for a short explanation. Messages show on the bottom line, so they never cover anything.
 
@@ -65,7 +70,7 @@ Labels on a player:
 | --- | --- |
 | `AVOID` / `GOOD` | You marked them that way |
 | `WIN TRADER?` | Died 10 or more times more than they killed in at least 2 losses out of their last 3 games, or 4 out of their last 10 |
-| `SMURF?` | A low account level for how they play |
+| `SMURF?` | A new account (low level, or few ranked games ever) with a rank, win rate or last 15 games too good for it. Hover it to see why |
 | `DUO` / `TRIO` / `5-STACK` | Queued together with the players on the same line at the left edge |
 | `MET BEFORE` | They've been in one of your matches |
 | `WON LAST 3` / `LOST LAST 3` | On a streak |
@@ -112,7 +117,7 @@ valset writes your games down in `profiles\games-<account>.json`. Riot only shar
 
 ### Tray score
 
-While valset is open, an icon next to the clock shows tonight's RR: blue when you're up, light when you're down. Hover for the full score, click to bring valset back. Windows may put it behind the **^** arrow; drag it out to keep it in view. Turn it off in **Options**.
+While valset is open, an icon next to the clock shows tonight's RR: blue when you're up, light when you're down. Hover for the full score, click to bring valset back. While valset is closed to the tray the icon is always there, even with this off. Windows may put it behind the **^** arrow; drag it out to keep it in view. Turn it off in **Options**.
 
 ### Notes and tags
 
@@ -138,9 +143,7 @@ Dodging gets Riot's normal penalty: **you lose RR in competitive and get a queue
 
 ### Updates
 
-valset checks this repo's [releases](https://github.com/yksaionara/valset/releases) when it starts (at most every 6 hours, one small request to GitHub). When a newer one is out, **update** shows at the top. Go to **Options** (`5`), click **Update**. It downloads the new `valset.exe`, checks it against the SHA-256 checksum GitHub lists for it, swaps it in and restarts. Your saves and options are untouched. If anything fails, the old exe stays as it was.
-
-Nothing installs until you say so. Turn the start-up check off with **Check for updates** in Options.
+Every time valset starts it checks this repo's [releases](https://github.com/yksaionara/valset/releases) (one small request to GitHub). When a newer one is out it installs it straight away: it downloads the new `valset.exe`, checks it against the SHA-256 checksum GitHub lists for it, swaps it in and restarts. The top bar shows how far along it is. Your saves and options are untouched. If anything fails, the old exe stays as it was and **update** at the top tries again. Offline, it carries on with the version you have.
 
 ### Settings
 

@@ -1,4 +1,4 @@
-//! Fills in the board in the background: who has queued with whom lately, everyone's last ten
+//! Fills in the board in the background: who has queued with whom lately, everyone's last fifteen
 //! games, then the rest of their ranked games this act. Riot limits how much can be asked for, so it
 //! goes one at a time and leaves room for what the board needs right away.
 use crate::riot::*;
@@ -258,7 +258,8 @@ pub fn step(fill: &Mutex<Fill>, api: &dyn Api, t: &Tables, told: &dyn Fn(&str, N
             let n = one.list.len();
             (one.sum.total, one.sum.done) = (n, one.at == n && one.listed);
             if one.at == n.min(RECENT) {
-                news.push((id.clone(), News::Stats(recent(one.games.clone(), one.mates.clone()))));
+                let r = Recent { full: true, ..recent(one.games.clone(), one.mates.clone()) };
+                news.push((id.clone(), News::Stats(r)));
             }
             if n > RECENT && one.at >= RECENT && (one.at % 5 == 0 || one.at == n) {
                 news.push((id, News::Act(one.sum)));
@@ -323,12 +324,12 @@ mod tests {
 
     #[test]
     fn adds_up_the_whole_act() {
-        // 60 games this act and 20 from before: 2.0 K/D in the newest ten, 1.0 in the rest
+        // 60 games this act and 20 from before: 2.0 K/D in the newest RECENT, 1.0 in the rest
         let id = |i: usize| format!("g{i}");
         let api = fake::Fake {
             act: 1000,
             ranked: HashMap::from([("fill-a".into(), hist((0..80).map(|i| (id(i), if i < 60 { 5000 - i as i64 } else { 900 - i as i64 }))))]),
-            matches: (0..80).map(|i| (id(i), Match { players: vec![seat("fill-a", "p", if i < 10 { 20 } else { 10 })], ..Default::default() })).collect(),
+            matches: (0..80).map(|i| (id(i), Match { players: vec![seat("fill-a", "p", if i < RECENT { 20 } else { 10 })], ..Default::default() })).collect(),
             ..Default::default()
         };
         let f = Mutex::new(Fill::default());
@@ -337,7 +338,7 @@ mod tests {
         let got = &run(&f, &api, &["fill-a"])["fill-a"];
         assert_eq!(got.stats.as_ref().map(|s| (s.games.len(), s.kd)), Some((RECENT, Some(2.0))));
         let a = got.act.unwrap();
-        assert_eq!((a.games, a.total, a.done, a.k, a.d), (60, 60, true, 700, 600));
+        assert_eq!((a.games, a.total, a.done, a.k, a.d), (60, 60, true, 600 + 10 * RECENT as i64, 600));
         let asked = lock(&api.asked).clone();
         assert!(asked.len() == 59 && !asked.contains(&id(30)) && !asked.contains(&id(60)));
         let _ = std::fs::remove_file(saved_at("fill-a"));

@@ -13,6 +13,11 @@ use std::time::Duration;
 /// base64 of {"platformType":"PC","platformOS":"Windows",...} exactly as the game sends it
 const PLATFORM: &str = "ew0KCSJwbGF0Zm9ybVR5cGUiOiAiUEMiLA0KCSJwbGF0Zm9ybU9TIjogIldpbmRvd3MiLA0KCSJwbGF0Zm9ybU9TVmVyc2lvbiI6ICIxMC4wLjE5MDQyLjEuMjU2LjY0Yml0IiwNCgkicGxhdGZvcm1DaGlwc2V0IjogIlVua25vd24iDQp9";
 pub const SKIN_SOCKET: &str = "bcef87d6-209b-46c6-8b19-fbe40bd95abc";
+const BUDDY_TYPE: &str = "dd3bf334-87f3-40bd-b043-682a57a8dc3a";
+const SPRAY_TYPE: &str = "d5f120f8-ff8c-4aac-92ea-f2b5acbe9475";
+/// Keys in `Skins` that aren't weapons: "buddy:<weapon id>" -> buddy level, "spray:<n>" -> spray.
+pub const BUDDY_KEY: &str = "buddy:";
+pub const SPRAY_KEY: &str = "spray:";
 pub const SHOWN_WEAPONS: [(&str, &str); 2] =
     [("Vandal", "9c82e19d-4575-0200-1a81-3eacf00cf872"), ("Phantom", "ee8e8d15-496b-07ac-e5f6-8fae5d4c7b1a")];
 /// The only kind of match valset looks at.
@@ -297,6 +302,8 @@ pub struct Row {
     pub agent: String,
     pub incognito: bool,
     pub level: Option<i64>,
+    pub card: Option<String>, // their player card's id
+    pub mastery: Option<i64>, // their mastery level on the agent they're on, if Riot says
 }
 #[derive(Clone)]
 pub struct Current {
@@ -313,6 +320,8 @@ pub struct Mmr {
     pub peak: i64,
     pub wins: i64,
     pub games: i64,
+    /// ranked games in every act they've played, this one too
+    pub career: i64,
     /// losses at 0 RR that still won't drop them a rank
     pub shields: i64,
 }
@@ -563,6 +572,32 @@ fn find_acts(content: &Value) -> Option<Acts> {
     Some(Acts { now, start, old })
 }
 
+/// Every gun's skin and buddy, and their sprays, from one player's loadout.
+fn read_loadout(lo: &Value) -> Skins {
+    let mut s = Skins::new();
+    for (weapon, item) in lo["Items"].as_object().into_iter().flatten() {
+        let weapon = weapon.to_lowercase();
+        if let Some(k) = text(&item["Sockets"][SKIN_SOCKET]["Item"], "ID") {
+            s.insert(weapon.clone(), k.to_lowercase());
+        }
+        let buddy = item["Sockets"].as_object().into_iter().flatten().map(|(_, x)| &x["Item"]).find(|x| x["TypeID"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(BUDDY_TYPE)));
+        if let Some(b) = buddy.and_then(|b| text(b, "ID")) {
+            s.insert(format!("{BUDDY_KEY}{weapon}"), b.to_lowercase());
+        }
+    }
+    // older replies list sprays by themselves, newer ones with the other expressions
+    let old = lo["Sprays"]["SpraySelections"].as_array().into_iter().flatten().filter_map(|x| text(x, "SprayID"));
+    let new = lo["Expressions"]["AESSelections"].as_array().into_iter().flatten()
+        .filter(|x| x["TypeID"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(SPRAY_TYPE)))
+        .filter_map(|x| text(x, "AssetID"));
+    let mut sprays: Vec<String> = old.chain(new).map(|x| x.to_lowercase()).collect();
+    sprays.dedup();
+    for (i, x) in sprays.into_iter().enumerate() {
+        s.insert(format!("{SPRAY_KEY}{i}"), x);
+    }
+    s
+}
+
 /// match id -> what it did to your rank, from Riot's list of your last ranked matches.
 fn read_moves(v: &Value) -> HashMap<String, RrMove> {
     let one = |m: &Value| {
@@ -575,8 +610,9 @@ fn read_moves(v: &Value) -> HashMap<String, RrMove> {
 /// Rank, peak and wins from Riot's reply about one player.
 fn read_mmr(v: &Value, acts: &Acts) -> Mmr {
     let seasons = &v["QueueSkills"]["competitive"]["SeasonalInfoBySeasonID"];
-    let mut peak = 0;
+    let (mut peak, mut career) = (0, 0);
     for (id, s) in seasons.as_object().into_iter().flatten() {
+        career += s["NumberOfGames"].as_i64().unwrap_or(0);
         let wins = s["WinsByTier"].as_object().into_iter().flat_map(|m| m.keys()).filter_map(|t| t.parse::<i64>().ok());
         let best = wins.chain(s["CompetitiveTier"].as_i64()).max().unwrap_or(0);
         // Immortal and Radiant moved up three places to make room for Ascendant
@@ -593,7 +629,7 @@ fn read_mmr(v: &Value, acts: &Acts) -> Mmr {
     }
     // only the first tier of a rank has shields; if Riot doesn't say how many are left, assume both
     let shields = if tier > 2 && tier % 3 == 0 { v["DerankProtectedGamesRemaining"].as_i64().unwrap_or(2) } else { 0 };
-    Mmr { tier, rr, peak: peak.max(tier), wins: n("NumberOfWinsWithPlacements"), games: n("NumberOfGames"), shields }
+    Mmr { tier, rr, peak: peak.max(tier), wins: n("NumberOfWinsWithPlacements"), games: n("NumberOfGames"), career, shields }
 }
 
 /// Everyone in your party, you included, even when you're alone. An error when Riot didn't say.
@@ -601,6 +637,17 @@ fn read_party(v: &Value, pid: &str) -> R<HashMap<String, String>> {
     let Some(list) = v["Members"].as_array() else { return err("Couldn't read your party.") };
     let m: HashMap<_, _> = list.iter().filter_map(|m| Some((text(m, "Subject")?, pid.to_string()))).collect();
     if m.is_empty() { err("Couldn't read your party.") } else { Ok(m) }
+}
+
+/// Agent mastery comes with every player in agent select and in the match: the lifetime level,
+/// or this act's if that's all there is.
+fn mastery(p: &Value) -> Option<i64> {
+    let b = if p["bonsaiBloomline"].is_object() { &p["bonsaiBloomline"] } else { &p["BonsaiBloomline"] };
+    let n = |k: &str| {
+        let lower = k[..1].to_lowercase() + &k[1..];
+        b[k].as_i64().or_else(|| b[lower.as_str()].as_i64()).filter(|v| *v > 0)
+    };
+    n("BloomlineLongLevel").or_else(|| n("BloomlineShortLevel"))
 }
 
 fn rows(list: &Value, team: Option<&str>) -> Vec<Row> {
@@ -612,6 +659,8 @@ fn rows(list: &Value, team: Option<&str>) -> Vec<Row> {
             agent: text(p, "CharacterID").unwrap_or_default().to_lowercase(),
             incognito: id["Incognito"] == true,
             level: if id["HideAccountLevel"] == true { None } else { id["AccountLevel"].as_i64() },
+            card: text(id, "PlayerCardID").map(|c| c.to_lowercase()),
+            mastery: mastery(p),
         }
     };
     list.as_array().into_iter().flatten().map(one).collect()
@@ -636,12 +685,15 @@ impl Api for RealApi {
         }
         let Some(mid) = self.pregame_id()? else { return Ok(None) };
         let m = self.get(format!("{}/pregame/v1/matches/{mid}", self.glz))?;
-        let ally = &m["AllyTeam"];
+        let (ally, enemy) = (&m["AllyTeam"], &m["EnemyTeam"]);
+        let mut players = rows(&ally["Players"], Some(ally["TeamID"].as_str().unwrap_or("?")));
+        // Riot keeps the enemy team empty until the match starts; if it ever fills it in, they show
+        players.extend(rows(&enemy["Players"], Some(enemy["TeamID"].as_str().unwrap_or("enemy"))));
         Ok(Some(Current {
             phase: Phase::Select,
             map_id: text(&m, "MapID").unwrap_or_default(),
             queue: text(&m, "QueueID").unwrap_or_default(),
-            players: rows(&ally["Players"], Some(ally["TeamID"].as_str().unwrap_or("?"))),
+            players,
             mid,
         }))
     }
@@ -677,10 +729,7 @@ impl Api for RealApi {
         for (i, e) in v["Loadouts"].as_array().into_iter().flatten().enumerate() {
             let lo = if e["Loadout"].is_object() { &e["Loadout"] } else { e };
             let Some(sub) = text(lo, "Subject").or_else(|| cur.players.get(i).map(|p| p.puuid.clone())) else { continue };
-            let skin = |id: &str| text(&lo["Items"][id]["Sockets"][SKIN_SOCKET]["Item"], "ID");
-            let s: Skins =
-                SHOWN_WEAPONS.iter().filter_map(|(_, id)| Some((id.to_string(), skin(id)?.to_lowercase()))).collect();
-            out.insert(sub, s);
+            out.insert(sub, read_loadout(lo));
         }
         Ok(out)
     }

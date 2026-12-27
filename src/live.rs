@@ -2,7 +2,7 @@
 //! hotkey going. The window only redraws when something here changes, so idling costs nothing.
 //!
 //! In the menus only the Riot Client on this PC is asked, no internet. In a match, names and
-//! loadouts are fetched once, ranks load first, then K/D and HS% from everyone's last three games.
+//! loadouts are fetched once, ranks load first, then everyone's last three games, then K/D and HS% from their last fifteen.
 //! The rest of their act and who queues with whom is filled in behind that, see `fill`.
 use crate::fill::{self, Fill, PAGE};
 use crate::mine::{self, Mine};
@@ -320,7 +320,9 @@ impl Live {
                 let t = tables();
                 let hist = api.history(&id, 0, PAGE).ok();
                 let newest = hist.as_deref().unwrap_or_default();
-                let s = recent_stats(&*api, &id, &newest[..newest.len().min(FORM)], &t).unwrap_or_default();
+                let mut s = recent_stats(&*api, &id, &newest[..newest.len().min(FORM)], &t).unwrap_or_default();
+                // three or fewer ranked games at all: that's everything, nothing more to wait for
+                s.full = hist.is_some() && newest.len() <= FORM;
                 me.learned(&mid, &id, |p| p.stats = Some(s));
                 // the older games wait until everyone has something to show
                 let act = api.act_start().unwrap_or(i64::MAX);
