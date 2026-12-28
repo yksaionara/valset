@@ -1,5 +1,6 @@
 //! The window's state and everything you can do in it. Screens are drawn in screens.rs.
 use crate::anim::Anim;
+use crate::deceive;
 use crate::demo::Demo;
 use crate::discord::{self, Discord, Status};
 use crate::gfx::*;
@@ -102,6 +103,7 @@ pub enum Act {
     Open,
     Delete,
     Undo,
+    Default, // this save loads by itself on new accounts
     Search,
     Refresh,
     Part(usize),
@@ -110,6 +112,10 @@ pub enum Act {
     Skip,
     Update, // try the update again
     Loadout, // open or close the whole loadout of the player picked
+    Client,  // open or wake the Riot Client
+    Hide,    // open it so friends see you as offline
+    Appear,  // switch between offline and online
+    Quit,
 }
 
 pub struct Hit {
@@ -140,7 +146,7 @@ pub enum Key {
 pub enum Dialog {
     Confirm { title: String, detail: String, yes_key: Key, act: Act },
     Input { title: String, hint: String, buf: String, then: Then },
-    Load { id: String, title: String, diff: Option<R<Vec<(&'static str, Option<usize>)>>>, on: [bool; 6], touched: bool },
+    Load { id: String, title: String, diff: Option<R<saves::Diff>>, on: [bool; 6], touched: bool },
 }
 /// What a typed line is for.
 #[derive(Clone, PartialEq)]
@@ -192,6 +198,7 @@ pub struct Ui {
     pub restart: bool,
     pub hidden: bool, // closed to the tray
     pub loadout: bool, // the details show the player's whole loadout
+    looked: String, // the account that was last checked for being new
     discord: Discord,
     discord_shown: Option<Status>,
     discord_since: (String, i64), // what the clock in your status counts from: agent select, the match, or the menus
@@ -257,6 +264,7 @@ impl Ui {
             restart: false,
             hidden: false,
             loadout: false,
+            looked: String::new(),
             discord: Discord::start(),
             discord_shown: None,
             discord_since: (String::new(), 0),
@@ -350,6 +358,7 @@ impl Ui {
         }
         self.view = self.live.view();
         self.refresh_discord();
+        self.greet();
         let gone = |b: &crate::tracker::Board, id: &str| !b.teams.iter().any(|t| t.players.iter().any(|p| p.puuid == id));
         if let Some(id) = &self.pick {
             if self.view.board.as_ref().is_none_or(|b| gone(b, id)) {
@@ -509,6 +518,26 @@ impl Ui {
         spawn(move || l.rebuild());
     }
 
+    /// Someone signed in: if VALORANT was never opened on that account, the default save goes onto it.
+    fn greet(&mut self) {
+        if self.demo.is_some() || self.view.account == self.looked || !self.prefs["default_save"].is_object() {
+            return;
+        }
+        self.looked = self.view.account.clone();
+        let (id, default) = (self.looked.clone(), self.prefs["default_save"].clone());
+        self.bg(move || saves::load_default(&id, &default), |ui, r| match r {
+            Ok(None) => {}
+            Ok(Some(m)) => {
+                ui.say(Kind::Ok, m);
+                ui.load_saves();
+            }
+            Err(e) => ui.say(Kind::Error, format!("Your default save wasn't loaded: {}", e.msg)),
+        });
+    }
+    pub fn default_save(&self, x: &Snap) -> bool {
+        saves::is_default(x, &self.prefs["default_save"])
+    }
+
     fn load_saves(&mut self) {
         self.bg(saves::listing, |ui, l| {
             ui.saves = Some(l);
@@ -548,6 +577,31 @@ impl Ui {
             }
             Act::Update => self.install_update(),
             Act::Loadout => self.loadout = !self.loadout,
+            Act::Client => self.run_client("Opening the Riot Client", deceive::open_client),
+            Act::Hide => {
+                if self.demo.is_some() {
+                    self.say(Kind::Info, "The demo doesn't touch your Riot Client");
+                } else if self.view.game_open {
+                    self.say(Kind::Warn, "Close VALORANT first. The Riot Client has to restart to hide you.");
+                } else if self.view.connected == Some(true) {
+                    self.confirm("Restart the Riot Client and hide?".into(), "It opens again by itself. Friends see you as offline", Key::Enter, a);
+                } else {
+                    self.run_client("Opening the Riot Client", deceive::launch);
+                }
+            }
+            Act::Appear => match deceive::state() {
+                deceive::State::Offline => {
+                    deceive::show(true);
+                    self.say(Kind::Info, "Friends can see you again");
+                }
+                deceive::State::Online => {
+                    deceive::show(false);
+                    self.say(Kind::Ok, "Friends see you as offline");
+                }
+                deceive::State::Starting => self.say(Kind::Info, "Waiting for the Riot Client to sign in"),
+                deceive::State::Off => self.act(Act::Hide),
+            },
+            Act::Quit => self.ask_quit(),
             Act::Skip => {
                 if let Some(d) = self.demo.clone() {
                     spawn(move || d.skip());
@@ -598,6 +652,17 @@ impl Ui {
                     self.confirm("Undo the last load?".into(), "Puts your settings back how they were", Key::Enter, a);
                 }
             }
+            Act::Default => {
+                let Some(x) = self.picked_save().filter(|x| !x.auto) else { return };
+                if self.default_save(&x) {
+                    self.set_pref("default_save", Value::Null);
+                    return self.say(Kind::Info, "New accounts are left alone again");
+                }
+                self.set_pref("default_save", json!({"puuid": x.puuid, "label": x.label}));
+                self.say(Kind::Ok, format!("\"{}\" now loads by itself on accounts that never opened VALORANT", x.title()));
+                self.looked.clear(); // whoever is signed in now may be one
+                self.greet();
+            }
             Act::Part(i) => {
                 if let Some(Dialog::Load { on, touched, .. }) = &mut self.dialog {
                     (on[i], *touched) = (!on[i], true);
@@ -608,6 +673,27 @@ impl Ui {
         }
     }
 
+    /// Quit, or say first what that breaks: chat runs through valset while you're hidden.
+    pub fn ask_quit(&mut self) {
+        if matches!(deceive::state(), deceive::State::Off) || self.demo.is_some() {
+            self.quit = true;
+        } else {
+            self.confirm("Quit valset?".into(), "It's hiding you: Riot chat stops until valset is open again", Key::Enter, Act::Quit);
+        }
+    }
+    fn run_client(&mut self, busy: &'static str, f: impl FnOnce() -> R<String> + Send + 'static) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.busy = Some(busy);
+        self.bg(f, |ui, r| {
+            ui.busy = None;
+            match r {
+                Ok(m) => ui.say(Kind::Ok, m),
+                Err(e) => ui.say(Kind::Error, e.msg),
+            }
+        });
+    }
     fn confirm(&mut self, title: String, detail: &str, yes_key: Key, act: Act) {
         self.dialog = Some(Dialog::Confirm { title, detail: detail.into(), yes_key, act });
     }
@@ -650,6 +736,7 @@ impl Ui {
                         if *id == id2 {
                             // start with just the parts that would change
                             if let (Ok(d), false) = (&r, *touched) {
+                                let d = &d.parts;
                                 if d.iter().any(|x| x.1.unwrap_or(0) > 0) {
                                     d.iter().enumerate().for_each(|(i, x)| on[i] = x.1.unwrap_or(0) > 0);
                                 }
@@ -678,10 +765,15 @@ impl Ui {
                 }
                 Act::Delete => {
                     if let Some(x) = self.picked_save() {
+                        if self.default_save(&x) {
+                            self.set_pref("default_save", Value::Null);
+                        }
                         self.run_save("Deleting", move || saves::do_delete(&x.id));
                     }
                 }
                 Act::Undo => self.run_save("Undoing", saves::do_undo),
+                Act::Hide => self.run_client("Restarting the Riot Client", deceive::launch),
+                Act::Quit => self.quit = true,
                 _ => {}
             },
             Some(Dialog::Input { buf, then, .. }) => match then {
@@ -749,7 +841,7 @@ impl Ui {
             Key::Char(c @ '1'..='5') => return self.go(TABS[c as usize - '1' as usize]),
             Key::Tab | Key::Right => return self.go(turn(1)),
             Key::BackTab | Key::Left => return self.go(turn(TABS.len() - 1)),
-            Key::Char('q') => return self.quit = true,
+            Key::Char('q') => return self.ask_quit(),
             Key::Char(']') => return self.act(Act::Skip),
             _ => {}
         }
@@ -775,6 +867,7 @@ impl Ui {
                     (Tab::Players, Key::Esc) => self.filter.clear(),
                     (Tab::Saves, Key::Del) => self.act(Act::Delete),
                     (Tab::Saves, Key::Char('u')) => self.act(Act::Undo),
+                    (Tab::Saves, Key::Char('d')) => self.act(Act::Default),
                     _ => {}
                 }
                 return;
@@ -847,12 +940,13 @@ fn toggle(ui: &mut Ui, k: &str) {
     let v = !ui.flag(k);
     ui.set_pref(k, json!(v));
 }
-pub const OPTIONS: [OptionRow; 8] = [
+pub const OPTIONS: [OptionRow; 9] = [
     OptionRow { name: "Look", about: "Click for another: colours, font and text size", flag: "", run: |ui| {
         let i = THEMES.iter().position(|t| t.name == pal().name).map_or(0, |i| (i + 1) % THEMES.len());
         use_theme(THEMES[i].name);
         ui.set_pref("look", json!(THEMES[i].name));
     } },
+    OptionRow { name: "Appear offline", about: "Friends don't see you're on. Riot chat runs through valset, like Deceive", flag: "", run: |ui| ui.act(Act::Appear) },
     OptionRow { name: "Animations", about: "Smooth movement everywhere", flag: "animations", run: |ui| toggle(ui, "animations") },
     OptionRow { name: "Gun skins", about: "Show everyone's Vandal and Phantom", flag: "show_skins", run: |ui| toggle(ui, "show_skins") },
     OptionRow { name: "Discord status", about: "Shows your match, score and rank on your Discord profile", flag: "discord", run: |ui| {

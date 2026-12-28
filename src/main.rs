@@ -3,6 +3,7 @@
 
 mod anim;
 mod cli;
+mod deceive;
 mod demo;
 mod discord;
 mod fill;
@@ -101,6 +102,9 @@ fn window(demo: bool, hold: bool) -> i32 {
                                    screens::W, screens::H, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null());
         if hwnd.is_null() {
             return 1;
+        }
+        if !demo {
+            live::spawn(deceive::resume); // only the one that's really running
         }
         let dark: i32 = 1;
         DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as _, 4); // dark title bar
@@ -234,8 +238,12 @@ unsafe fn tray_menu(hwnd: HWND) {
     match pick as usize {
         MENU_OPEN => show(hwnd),
         MENU_QUIT => {
-            with(|u| u.quit = true);
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            with(|u| u.ask_quit());
+            if with(|u| u.quit) == Some(true) {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            } else {
+                show(hwnd); // it has a question first
+            }
         }
         _ => {}
     }

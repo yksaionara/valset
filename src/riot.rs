@@ -13,6 +13,8 @@ use std::time::Duration;
 /// base64 of {"platformType":"PC","platformOS":"Windows",...} exactly as the game sends it
 const PLATFORM: &str = "ew0KCSJwbGF0Zm9ybVR5cGUiOiAiUEMiLA0KCSJwbGF0Zm9ybU9TIjogIldpbmRvd3MiLA0KCSJwbGF0Zm9ybU9TVmVyc2lvbiI6ICIxMC4wLjE5MDQyLjEuMjU2LjY0Yml0IiwNCgkicGxhdGZvcm1DaGlwc2V0IjogIlVua25vd24iDQp9";
 pub const SKIN_SOCKET: &str = "bcef87d6-209b-46c6-8b19-fbe40bd95abc";
+/// The status of an error that will likely be gone in a second: no internet, or Riot is busy.
+pub const BLIP: u16 = 599;
 const BUDDY_TYPE: &str = "dd3bf334-87f3-40bd-b043-682a57a8dc3a";
 const SPRAY_TYPE: &str = "d5f120f8-ff8c-4aac-92ea-f2b5acbe9475";
 /// Keys in `Skins` that aren't weapons: "buddy:<weapon id>" -> buddy level, "spray:<n>" -> spray.
@@ -32,7 +34,6 @@ pub struct Session {
     pub region: Option<String>,
     pub token: String,
     pub entitlements: String,
-    pub pp_host: String,
 }
 
 impl Session {
@@ -41,6 +42,15 @@ impl Session {
             Some(n) => format!("{n}#{}", self.tag.as_deref().unwrap_or("")),
             None => self.puuid.chars().take(8).collect(),
         }
+    }
+    /// Where this account's settings are kept.
+    pub fn pp_host(&self) -> String {
+        let cluster = match self.region.as_deref().unwrap_or("eu") {
+            "na" | "latam" | "br" => "usw2",
+            "ap" | "kr" => "apse1",
+            _ => "euc1",
+        };
+        format!("{cluster}.pp.sgp.pvp.net")
     }
     pub fn headers(&self) -> Headers {
         vec![
@@ -54,15 +64,26 @@ impl Session {
 
 // ---- the Riot Client on this PC
 
+const CLOSED: &str = "The Riot Client isn't open.";
+/// It leaves its process running after its window and the game close, but signs itself out of
+/// everything until it's opened again.
+const ASLEEP: &str = "The Riot Client is asleep in the background. Open it to wake it up.";
+const STARTING: &str = "The Riot Client is still starting...";
+
 fn local_client() -> R<(String, Headers)> {
     let path = local_appdata().join("Riot Games/Riot Client/Config/lockfile");
-    if !path.exists() {
-        return err("Riot Client isn't running. Open it and log in.");
-    }
-    let raw = std::fs::read_to_string(&path)?;
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return err(CLOSED),
+        Err(_) => return err(STARTING), // it's being written right now
+    };
     let p: Vec<&str> = raw.trim().split(':').collect(); // name:pid:port:password:protocol
     if p.len() < 5 {
-        return err("The Riot Client is still starting.");
+        return err(STARTING);
+    }
+    // a crash leaves the file behind, and Windows takes seconds to say nobody's listening
+    if p[p.len() - 4].parse().is_ok_and(|pid| !pid_alive(pid)) {
+        return err(CLOSED);
     }
     let auth = b64::STANDARD.encode(format!("riot:{}", p[p.len() - 2]));
     Ok((format!("https://127.0.0.1:{}", p[p.len() - 3]), vec![("Authorization".into(), format!("Basic {auth}"))]))
@@ -72,13 +93,16 @@ fn text(v: &Value, k: &str) -> Option<String> {
     v[k].as_str().filter(|s| !s.is_empty()).map(String::from)
 }
 
+/// Who's signed in. Only the Riot Client on this PC is asked, so it takes a few milliseconds.
 pub fn get_session() -> R<Session> {
     let (base, auth) = local_client()?;
     let local = |p: &str| http("GET", &format!("{base}{p}"), &auth, None);
-    let none = "Riot Client is open but no account is logged in.";
+    let none = "The Riot Client is open but no account is signed in.";
     let ent = match local("/entitlements/v1/token") {
         Ok(v) => v,
-        Err(e) if e.status == 0 => return err("Riot Client isn't responding (still starting, or it closed)."),
+        Err(e) if e.status == 0 => return err(STARTING),
+        // asleep, even the parts that need no account are gone
+        Err(e) if e.status == 404 && local("/riotclient/region-locale").is_err_and(|e| e.status == 404) => return err(ASLEEP),
         Err(_) if game_running() => {
             return err("The Riot Client lost its sign-in. Open its window and sign in again, or restart it.")
         }
@@ -86,7 +110,7 @@ pub fn get_session() -> R<Session> {
     };
     let (Some(puuid), Some(token)) = (text(&ent, "subject"), text(&ent, "accessToken")) else { return err(none) };
     let (mut name, mut tag) = (None, None);
-    for p in ["/player-account/aliases/v1/active", "/chat/v1/session"] {
+    for p in ["/chat/v1/session", "/player-account/aliases/v1/active"] {
         if let Ok(d) = local(p) {
             name = text(&d, "game_name");
             tag = text(&d, "tag_line").or_else(|| text(&d, "game_tag"));
@@ -95,40 +119,36 @@ pub fn get_session() -> R<Session> {
             }
         }
     }
-    // The VALORANT config folder name ends in the game region (e.g. "-eu"); the Riot Client's
-    // own region is the account's home and can differ.
-    let mut region = account_config_dirs(&puuid).first().and_then(|d| {
-        d.file_name()?.to_string_lossy().rsplit_once('-').map(|x| x.1.to_string())
-    });
-    if region.is_none() {
-        region = local("/riotclient/region-locale").ok().and_then(|v| text(&v, "region"));
+    let folder = || account_config_dirs(&puuid).first().and_then(|d| d.file_name()?.to_string_lossy().rsplit_once('-').map(|x| x.1.to_string()));
+    // The client knows where the account plays, also when it never opened VALORANT. Its own
+    // region is something else: which League server the account is from.
+    let region = ["/player-affinity/product/v2/cached-affinity/valorant", "/product-metadata/v2/products/valorant/player-affinity-token"]
+        .into_iter()
+        .find_map(|p| text(&local(p).ok()?["affinities"], "live"))
+        .or_else(folder)
+        .or_else(|| local("/riotclient/region-locale").ok().and_then(|v| text(&v, "region")).map(|r| plays_in(&r).into()))
+        .map(|r| r.to_lowercase());
+    Ok(Session { puuid, name, tag, region, token, entitlements: text(&ent, "token").unwrap_or_default() })
+}
+
+/// The VALORANT region for one of the Riot Client's own.
+fn plays_in(region: &str) -> &'static str {
+    match region.to_uppercase().as_str() {
+        "NA" | "NA1" => "na",
+        "BR" | "BR1" => "br",
+        "LA1" | "LA2" | "LAN" | "LAS" => "latam",
+        "KR" => "kr",
+        "JP" | "JP1" | "OC1" | "OCE" | "SG2" | "PH2" | "TH2" | "TW2" | "VN2" | "SEA" | "AP" => "ap",
+        _ => "eu", // EUW, EUNE, TR, RU, ME
     }
-    let pp_host = pp_host(&token, region.as_deref());
-    Ok(Session { puuid, name, tag, region, token, entitlements: text(&ent, "token").unwrap_or_default(), pp_host })
 }
 
-/// Riot's affinity service says which settings cluster the account lives on.
-fn pp_host(token: &str, region: Option<&str>) -> String {
-    let affinity = || -> Option<String> {
-        let h = [("Authorization".to_string(), format!("Bearer {token}"))];
-        let raw = http_bytes("GET", "https://riot-geo.pas.si.riotgames.com/pas/v1/product/valorant", &h, None).ok()?;
-        let jwt = String::from_utf8(raw).ok()?;
-        let body = b64::URL_SAFE_NO_PAD.decode(jwt.trim().split('.').nth(1)?.trim_end_matches('=')).ok()?;
-        text(&serde_json::from_slice(&body).ok()?, "affinity")
-    };
-    let code = affinity().or(region.map(String::from)).unwrap_or_else(|| "na".into()).to_lowercase();
-    let prefix = match code.as_str() {
-        "eu" | "eu1" | "euc1" | "tr" | "tr1" => "euc1",
-        "na" | "na1" | "us" | "usw2" | "latam" | "br" => "usw2",
-        "ap" | "ap1" | "apse1" | "sea" | "kr" | "kr1" => "apse1",
-        other => other,
-    };
-    format!("{prefix}.pp.sgp.pvp.net")
+/// Where the game keeps a folder per account, named <account id>-<region>.
+pub fn config_root() -> PathBuf {
+    local_appdata().join("VALORANT/Saved/Config")
 }
-
 pub fn account_config_dirs(puuid: &str) -> Vec<PathBuf> {
-    let root = local_appdata().join("VALORANT/Saved/Config");
-    let mut v: Vec<PathBuf> = std::fs::read_dir(root)
+    let mut v: Vec<PathBuf> = std::fs::read_dir(config_root())
         .into_iter()
         .flatten()
         .flatten()
@@ -139,15 +159,24 @@ pub fn account_config_dirs(puuid: &str) -> Vec<PathBuf> {
     v
 }
 
-/// The newest client version in the game's log; a stale one makes Riot answer 404.
+/// The client version from the game's log; a stale one makes Riot answer 404. Read again when the
+/// log has changed, because the game can update while valset is open.
 pub fn client_version() -> String {
-    static CUR: Mutex<Option<String>> = Mutex::new(None);
+    use std::io::Read;
+    static CUR: Mutex<(Option<std::time::SystemTime>, Option<String>)> = Mutex::new((None, None));
     let mut cur = lock(&CUR);
-    if cur.is_none() {
-        let raw = std::fs::read(local_appdata().join("VALORANT/Saved/Logs/ShooterGame.log")).unwrap_or_default();
-        *cur = find_version(&String::from_utf8_lossy(&raw));
+    let path = local_appdata().join("VALORANT/Saved/Logs/ShooterGame.log");
+    let at = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    if cur.1.is_none() || cur.0 != at {
+        // it's near the top, and the whole log can be tens of megabytes
+        let mut raw = vec![];
+        let _ = std::fs::File::open(&path).and_then(|f| f.take(512 * 1024).read_to_end(&mut raw));
+        let v = find_version(&String::from_utf8_lossy(&raw));
+        if v.is_some() {
+            *cur = (at, v);
+        }
     }
-    cur.clone().unwrap_or_else(|| "unknown".into())
+    cur.1.clone().unwrap_or_else(|| "unknown".into())
 }
 
 fn find_version(log: &str) -> Option<String> {
@@ -375,6 +404,10 @@ pub trait Api: Send + Sync {
     fn has(&self, _mid: &str) -> bool {
         true
     }
+    /// Did Riot say to stop asking for lists for a while?
+    fn blocked(&self) -> bool {
+        false
+    }
     /// Can a list, or else a match, that isn't urgent be asked for now?
     fn room(&self, _list: bool) -> bool {
         true
@@ -438,7 +471,9 @@ impl Backend for RealBackend {
         game_running()
     }
     fn client(&self, puuid: &str) -> Option<Client> {
-        read_client(&presences().into_iter().find(|(id, _)| id == puuid)?.1)
+        // appearing offline, the client's own list may not have you in it
+        let me = crate::deceive::mine().or_else(|| Some(presences().into_iter().find(|(id, _)| id == puuid)?.1));
+        read_client(&me?)
     }
     fn party_ids(&self) -> HashMap<String, String> {
         let id = |p: &Value| text(p, "partyId").or_else(|| text(&p["partyPresenceData"], "partyId"));
@@ -546,8 +581,18 @@ impl RealApi {
     fn get(&self, url: String) -> R<Value> {
         Ok(self.bytes("GET", &url, None)?.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null))
     }
+    /// Like `get`, but no answer is a BLIP rather than nothing: only Riot can say there's no match.
+    fn ask(&self, url: String) -> R<Value> {
+        match http("GET", &url, &self.h, None) {
+            Err(e) if e.status == 404 => Ok(Value::Null),
+            Err(e) if e.status == 0 || e.status == 429 || e.status >= 500 => Err(Err { status: BLIP, ..e }),
+            Err(e) if matches!(e.status, 400 | 401 | 403) => err(format!("Riot refused the request (HTTP {}). Restart the Riot Client.", e.status)),
+            Err(_) => Ok(Value::Null),
+            v => v,
+        }
+    }
     fn pregame_id(&self) -> R<Option<String>> {
-        Ok(text(&self.get(format!("{}/pregame/v1/players/{}", self.glz, self.s.puuid))?, "MatchID"))
+        Ok(text(&self.ask(format!("{}/pregame/v1/players/{}", self.glz, self.s.puuid))?, "MatchID"))
     }
     /// The act being played. Kept for an hour for the whole program: the list is a big download,
     /// and every rank needs it. Whoever asks first fetches it, the others wait for that.
@@ -685,9 +730,9 @@ impl Api for RealApi {
     }
 
     fn current(&self) -> R<Option<Current>> {
-        let me = self.get(format!("{}/core-game/v1/players/{}", self.glz, self.s.puuid))?;
+        let me = self.ask(format!("{}/core-game/v1/players/{}", self.glz, self.s.puuid))?;
         if let Some(mid) = text(&me, "MatchID") {
-            let m = self.get(format!("{}/core-game/v1/matches/{mid}", self.glz))?;
+            let m = self.ask(format!("{}/core-game/v1/matches/{mid}", self.glz))?;
             return Ok(Some(Current {
                 phase: Phase::Game,
                 map_id: text(&m, "MapID").unwrap_or_default(),
@@ -697,7 +742,7 @@ impl Api for RealApi {
             }));
         }
         let Some(mid) = self.pregame_id()? else { return Ok(None) };
-        let m = self.get(format!("{}/pregame/v1/matches/{mid}", self.glz))?;
+        let m = self.ask(format!("{}/pregame/v1/matches/{mid}", self.glz))?;
         let (ally, enemy) = (&m["AllyTeam"], &m["EnemyTeam"]);
         let mut players = rows(&ally["Players"], Some(ally["TeamID"].as_str().unwrap_or("?")));
         // Riot keeps the enemy team empty until the match starts; if it ever fills it in, they show
@@ -795,12 +840,15 @@ impl Api for RealApi {
     fn has(&self, mid: &str) -> bool {
         lock(&self.details).iter().any(|(k, _)| k == mid) || match_cache().join(format!("{mid}.json")).exists()
     }
+    fn blocked(&self) -> bool {
+        lock(&LISTS).until > now()
+    }
     fn room(&self, list: bool) -> bool {
         lock(if list { &LISTS } else { &MATCHES }).room(now())
     }
 }
 
-/// Load the name tables early, so the first board already has pictures.
+/// Load the name tables early, so the first board already has pictures. Can be a big download.
 pub fn warm_up() {
     tables();
     prune_match_cache();
@@ -866,6 +914,12 @@ mod tests {
         })
     }
 
+    #[test]
+    fn every_account_gets_a_real_region() {
+        assert_eq!((plays_in("ME1"), plays_in("EUW"), plays_in("LA2"), plays_in("oc1"), plays_in("KR")), ("eu", "eu", "latam", "ap", "kr"));
+        let host = |r: &str| Session { region: Some(r.into()), ..Default::default() }.pp_host();
+        assert_eq!((host("eu"), host("br"), host("kr")), ("euc1.pp.sgp.pvp.net".into(), "usw2.pp.sgp.pvp.net".into(), "apse1.pp.sgp.pvp.net".into()));
+    }
     #[test]
     fn background_work_leaves_room() {
         let mut b = Budget::new(125.0, 50);

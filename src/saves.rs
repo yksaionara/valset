@@ -2,18 +2,20 @@
 //!   * Riot's cloud: sens, keybinds, crosshair, audio, general
 //!   * GameUserSettings.ini on this PC: video
 //! A load backs the account up first and keeps everything it doesn't recognise untouched.
-use crate::riot::{account_config_dirs, client_version, get_session, Session};
+use crate::riot::{account_config_dirs, client_version, config_root, get_session, Session};
 use crate::util::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 const SETTINGS_TYPE: &str = "Ares.PlayerSettings";
 const VIDEO_FILE: &str = "GameUserSettings.ini";
 pub const CATEGORIES: [&str; 6] = ["sens", "crosshair", "keybinds", "audio", "general", "video"];
 const AUTO_KEEP: usize = 10;
+static WRITING: Mutex<()> = Mutex::new(()); // one load at a time
 
 // ---- Riot's cloud copy
 
@@ -29,20 +31,47 @@ fn encode_blob(v: &Value) -> R<String> {
     Ok(STANDARD.encode(z.finish()?))
 }
 fn pp_call(s: &Session, method: &str, path: &str, body: Option<&Value>) -> R<Value> {
-    http(method, &format!("https://{}/playerPref/v3/{path}", s.pp_host), &s.headers(), body).map_err(|e| match e.status {
-        401 | 403 => Err { msg: format!("Riot refused the request (HTTP {}). Restart the Riot Client.", e.status), ..e },
-        404 => Err { msg: "Riot returned 404. Launch VALORANT once after a patch, then try again.".into(), ..e },
-        _ => e,
-    })
-}
-pub fn get_cloud(s: &Session) -> R<Value> {
-    let r = pp_call(s, "GET", &format!("getPreference/{SETTINGS_TYPE}"), None)?;
-    match r["data"].as_str().filter(|d| !d.is_empty()) {
-        Some(d) => {
-            let v = decode_blob(d)?;
-            if v.is_object() { Ok(v) } else { err("Riot sent settings valset can't read.") }
+    let url = format!("https://{}/playerPref/v3/{path}", s.pp_host());
+    // reading or writing the same settings twice changes nothing, so a hiccup is simply tried again
+    for pause in [400, 1500] {
+        match http(method, &url, &s.headers(), body) {
+            Err(e) if e.status == 0 || e.status == 429 || e.status >= 500 => {
+                std::thread::sleep(std::time::Duration::from_millis(pause.max(e.retry.min(5) * 1000)))
+            }
+            r => return r.map_err(refused),
         }
-        None => err("Riot has no settings stored for this account yet. Launch VALORANT on it once."),
+    }
+    http(method, &url, &s.headers(), body).map_err(refused)
+}
+fn refused(e: Err) -> Err {
+    match e.status {
+        401 | 403 => Err { msg: format!("Riot refused the request (HTTP {}). Restart the Riot Client.", e.status), ..e },
+        _ => e,
+    }
+}
+/// The account's settings at Riot. None: it never had any, because VALORANT was never opened on it.
+pub fn get_cloud(s: &Session) -> R<Option<Value>> {
+    match pp_call(s, "GET", &format!("getPreference/{SETTINGS_TYPE}"), None) {
+        Ok(r) => read_cloud(&r),
+        Err(e) if never_stored(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+/// Riot has its own name for this. The HTTP status alone won't do: a 404 is also what it says when
+/// the address is gone, and taking that for an empty account could write over someone's settings.
+fn never_stored(e: &Err) -> bool {
+    e.code == "PLAYER_PREFERENCE_NOT_FOUND"
+}
+fn read_cloud(r: &Value) -> R<Option<Value>> {
+    match &r["data"] {
+        Value::String(d) if !d.is_empty() => {
+            let v = decode_blob(d)?;
+            if v.is_object() { Ok(Some(v)) } else { err("Riot sent settings valset can't read.") }
+        }
+        Value::String(_) => Ok(None),
+        Value::Null if r.is_object() => Ok(None),
+        // anything else isn't an answer: never take it for an empty account and write over it
+        _ => err("Riot sent settings valset can't read."),
     }
 }
 fn put_cloud(s: &Session, v: &Value) -> R<()> {
@@ -56,7 +85,7 @@ pub fn category(setting: &str) -> &'static str {
     // these belong to this PC or account, and are never loaded onto another
     let exact = ["VoiceDeviceCaptureHandle", "VoiceDeviceRenderHandle", "DefaultMonitorDeviceID",
                  "PreferredMonitorDeviceID", "PreferredGamePods"];
-    if exact.contains(&name) || ["HasSeen", "HasAccepted", "HasEver", "LastSeen"].iter().any(|p| name.starts_with(p)) {
+    if exact.contains(&name) || ["HasSeen", "HasAccepted", "HasEver", "LastSeen", "LastAccepted"].iter().any(|p| name.starts_with(p)) {
         return "machine";
     }
     let e = name.to_lowercase();
@@ -109,6 +138,22 @@ pub fn merge(current: &Value, save: &Value, cats: &[&str]) -> Value {
         }
     }
     Value::Object(out)
+}
+
+/// Settings for an account that has none yet: the chosen parts of the save, plus what the game needs
+/// to take them as settings that were already in use.
+fn first(save: &Value, cats: &[&str]) -> Value {
+    let mut out = merge(&json!({}), save, cats);
+    for (k, v) in save.as_object().into_iter().flatten() {
+        if k.to_lowercase().contains("version") {
+            out[k] = v.clone();
+        } else if is_setting_list(Some(v)) {
+            let applied = v.as_array().into_iter().flatten().filter(|i| setting(i).ends_with("::HasEverAppliedRoamingSettings"));
+            let list = out[k].as_array().cloned().unwrap_or_default();
+            out[k] = list.into_iter().chain(applied.cloned()).collect();
+        }
+    }
+    out
 }
 
 /// 1 and 1.0 are the same setting, whichever way Riot writes it back.
@@ -212,13 +257,21 @@ fn save_video(puuid: &str, dest: &Path) -> R<Vec<String>> {
     Ok(saved)
 }
 /// Returns how many files were written, or why none could be.
-fn load_video(from: &Path, puuid: &str) -> R<Result<usize, &'static str>> {
-    let (sources, targets) = (subdirs(from), account_config_dirs(puuid));
+fn load_video(from: &Path, s: &Session) -> R<Result<usize, &'static str>> {
+    let mut targets = account_config_dirs(&s.puuid);
+    if let (true, Some(r)) = (targets.is_empty(), &s.region) {
+        // VALORANT was never opened on it here: make the folder the game would
+        targets.push(config_root().join(format!("{}-{r}", s.puuid)));
+    }
+    copy_video(from, &s.puuid, targets)
+}
+fn copy_video(from: &Path, puuid: &str, targets: Vec<PathBuf>) -> R<Result<usize, &'static str>> {
+    let sources = subdirs(from);
     if sources.is_empty() {
         return Ok(Err("This save has no video settings."));
     }
     if targets.is_empty() {
-        return Ok(Err("Video needs VALORANT launched once on this account."));
+        return Ok(Err("Video wasn't loaded: the Riot Client didn't say which region this account plays in."));
     }
     let mut n = 0;
     for t in targets {
@@ -327,7 +380,12 @@ fn free_dir(base: &Path, name: &str) -> PathBuf {
 }
 
 pub fn save(s: &Session, label: &str, auto: bool) -> R<Snap> {
-    let cloud = get_cloud(s)?;
+    match get_cloud(s)? {
+        Some(cloud) => save_these(s, label, auto, &cloud),
+        None => err("This account has no settings yet. Load one of your saves onto it, or open VALORANT on it once."),
+    }
+}
+fn save_these(s: &Session, label: &str, auto: bool, cloud: &Value) -> R<Snap> {
     let now = chrono::Local::now();
     let base = profiles().join(&s.puuid).join("snapshots");
     let sl = slug(label);
@@ -335,7 +393,7 @@ pub fn save(s: &Session, label: &str, auto: bool) -> R<Snap> {
     let path = free_dir(&base, &if sl.is_empty() { stamp } else { format!("{stamp}_{sl}") });
     let write = || -> R<Snap> {
         std::fs::create_dir_all(&path)?;
-        std::fs::write(path.join("cloud.json"), serde_json::to_vec_pretty(&cloud)?)?;
+        std::fs::write(path.join("cloud.json"), serde_json::to_vec_pretty(cloud)?)?;
         let video = save_video(&s.puuid, &path.join("video"))?;
         let created = now.format("%Y-%m-%dT%H:%M:%S").to_string();
         let meta = json!({
@@ -365,6 +423,15 @@ pub fn save(s: &Session, label: &str, auto: bool) -> R<Snap> {
     Ok(new)
 }
 
+const FIRST: &str = " It's this account's first settings, so there's nothing to undo to.";
+
+/// Write the settings and read them back. Returns what to say if they aren't the same.
+fn put_checked(s: &Session, v: &Value) -> R<&'static str> {
+    put_cloud(s, v)?;
+    let same = get_cloud(s).is_ok_and(|c| c.is_some_and(|c| flatten(&c) == flatten(v)));
+    Ok(if same { "" } else { " Riot's copy doesn't fully match, check it in game." })
+}
+
 /// Back the account up, then write the chosen parts of the save onto it. Returns a note to add
 /// to the result, if something needs saying.
 pub fn apply(s: &Session, snap: &Snap, cats: &[&str], backup: &str) -> R<String> {
@@ -375,19 +442,62 @@ pub fn apply(s: &Session, snap: &Snap, cats: &[&str], backup: &str) -> R<String>
     let cloud: Vec<&str> = cats.iter().copied().filter(|c| *c != "video").collect();
     if !cloud.is_empty() {
         let theirs = snap.cloud()?; // read it before anything changes
-        save(s, backup, true)?;
-        let merged = merge(&get_cloud(s)?, &theirs, &cloud);
-        put_cloud(s, &merged)?;
-        if get_cloud(s).map(|c| flatten(&c) != flatten(&merged)).unwrap_or(true) {
-            note = " Riot's copy doesn't fully match, check it in game.".into();
-        }
+        let merged = match get_cloud(s)? {
+            Some(now) => {
+                save_these(s, backup, true, &now)?;
+                merge(&now, &theirs, &cloud)
+            }
+            None => {
+                note = FIRST.into();
+                first(&theirs, &cloud)
+            }
+        };
+        note += put_checked(s, &merged)?;
     }
     if cats.contains(&"video") {
-        if let Err(why) = load_video(&snap.path.join("video"), &s.puuid)? {
+        if let Err(why) = load_video(&snap.path.join("video"), s)? {
             note += &format!(" {why}");
         }
     }
     Ok(note)
+}
+
+/// The save that loads by itself on accounts VALORANT was never opened on. It's remembered by account
+/// and name, so saving again under that name keeps it the default.
+pub fn is_default(x: &Snap, default: &Value) -> bool {
+    !x.auto && default["puuid"] == x.puuid.as_str() && default["label"].as_str().is_some_and(|l| l.trim().eq_ignore_ascii_case(x.label.trim()))
+}
+/// Nobody asked for this load, so it only ever writes to an account that has nothing: Riot has to say
+/// so twice, and any doubt means leaving it alone.
+fn only_if_new(look: impl Fn() -> R<bool>, write: impl FnOnce() -> R<String>) -> R<Option<String>> {
+    if !look()? {
+        return Ok(None);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(if cfg!(test) { 0 } else { 1000 }));
+    if look()? { write().map(Some) } else { Ok(None) }
+}
+/// `puuid` just signed in: give it the default save if it's new. None: there was nothing to do.
+pub fn load_default(puuid: &str, default: &Value) -> R<Option<String>> {
+    if is_demo() || !account_config_dirs(puuid).is_empty() {
+        return Ok(None); // VALORANT was opened on it here before
+    }
+    let Some(snap) = all(None).into_iter().find(|x| is_default(x, default)) else { return Ok(None) };
+    let _one = lock(&WRITING);
+    let s = get_session()?;
+    if s.puuid != puuid {
+        return Ok(None); // someone else signed in meanwhile, and gets their own look
+    }
+    let look = || Ok(!game_running() && account_config_dirs(puuid).is_empty() && get_cloud(&s)?.is_none());
+    only_if_new(look, || {
+        let mut note = put_checked(&s, &first(&snap.cloud()?, &CATEGORIES))?.to_string();
+        // the settings are in by now, so a problem with the video file is only something to mention
+        match load_video(&snap.path.join("video"), &s) {
+            Ok(Ok(_)) => {}
+            Ok(Err(why)) => note += &format!(" {why}"),
+            Err(e) => note += &format!(" Video wasn't loaded: {}", e.msg),
+        }
+        Ok(format!("New account: loaded \"{}\" onto {}.{note}", snap.title(), s.display()))
+    })
 }
 
 fn undo_backup(puuid: &str) -> Option<Snap> {
@@ -426,6 +536,7 @@ pub fn do_save(label: &str) -> R<String> {
 }
 pub fn do_load(id: &str, cats: &[&str]) -> R<String> {
     guard()?;
+    let _one = lock(&WRITING);
     let s = get_session()?; // whoever is signed in right now gets the settings
     let snap = find(id, Some(&s.puuid))?;
     let note = apply(&s, &snap, cats, "before restore")?;
@@ -433,6 +544,7 @@ pub fn do_load(id: &str, cats: &[&str]) -> R<String> {
 }
 pub fn do_undo() -> R<String> {
     guard()?;
+    let _one = lock(&WRITING);
     let s = get_session()?;
     let Some(b) = undo_backup(&s.puuid) else { return err("Nothing to undo on this account.") };
     let note = apply(&s, &b, &CATEGORIES, "before undo")?;
@@ -453,20 +565,28 @@ pub fn do_delete(id: &str) -> R<String> {
 }
 
 /// How many settings a load would change, per part. None: the save doesn't have that part.
-pub fn do_diff(id: &str) -> R<Vec<(&'static str, Option<usize>)>> {
+#[derive(Clone)]
+pub struct Diff {
+    pub parts: Vec<(&'static str, Option<usize>)>,
+    pub fresh: bool, // the account has no settings yet
+}
+pub fn do_diff(id: &str) -> R<Diff> {
     guard()?;
     let s = get_session()?;
     let snap = find(id, Some(&s.puuid))?;
-    let (cur, old) = (flatten(&get_cloud(&s)?), flatten(&snap.cloud()?));
+    let now = get_cloud(&s)?;
+    let fresh = now.is_none();
+    let (cur, old) = (flatten(&now.unwrap_or_default()), flatten(&snap.cloud()?));
     let keys: BTreeSet<_> = cur.keys().chain(old.keys()).collect();
     let changed = |c: &str| keys.iter().filter(|k| k.0 == c && cur.get(**k) != old.get(**k)).count();
     let video = || {
         let src = subdirs(&snap.path.join("video")).into_iter().next()?;
-        let Some(dir) = account_config_dirs(&s.puuid).into_iter().next() else { return Some(1) };
-        let (a, b) = (read_ini_dir(&dir), read_ini_dir(&src));
+        let dir = account_config_dirs(&s.puuid).into_iter().next();
+        let (a, b) = (dir.map(|d| read_ini_dir(&d)).unwrap_or_default(), read_ini_dir(&src));
         Some(a.keys().chain(b.keys()).collect::<BTreeSet<_>>().iter().filter(|k| a.get(**k) != b.get(**k)).count())
     };
-    Ok(CATEGORIES.iter().map(|c| (*c, if *c == "video" { video() } else { Some(changed(c)) })).collect())
+    let parts = CATEGORIES.iter().map(|c| (*c, if *c == "video" { video() } else { Some(changed(c)) })).collect();
+    Ok(Diff { parts, fresh })
 }
 
 // ---- sharing a save as a .zip
@@ -477,7 +597,7 @@ pub fn export(x: &Snap, file: &Path) -> R<()> {
             if p.is_dir() { walk(&p, out) } else { out.push(p) }
         }
     }
-    let bad = |e: zip::result::ZipError| Err { msg: format!("Couldn't write the zip: {e}"), status: 0, retry: 0 };
+    let bad = |e: zip::result::ZipError| Err { msg: format!("Couldn't write the zip: {e}"), status: 0, retry: 0, code: String::new() };
     let mut z = zip::ZipWriter::new(std::fs::File::create(file)?);
     let mut files = vec![];
     walk(&x.path, &mut files);
@@ -543,6 +663,86 @@ mod tests {
         let all = merge(&a, &b, &CATEGORIES);
         assert_eq!(all["actionMappings"][0]["key"], "V");
         assert_eq!(flatten(&all)[&("machine".into(), "DefaultMonitorDeviceID".into())], json!("mon-a")); // stays this PC's
+    }
+
+    #[test]
+    fn an_account_without_settings_gets_the_whole_save() {
+        let mut a = cloud(0.42, "mine", "mon-a", "V");
+        a["boolSettings"] = json!([{"settingEnum": "E::HasEverAppliedRoamingSettings", "value": true},
+            {"settingEnum": "E::HasAcceptedCodeOfConduct", "value": true}, {"settingEnum": "E::LastAcceptedCodeOfConductVersion", "value": true}]);
+        let f = first(&a, &CATEGORIES);
+        assert_eq!((&f["roamingSetttingsVersion"], &f["actionMappings"][0]["key"]), (&json!(7), &json!("V")));
+        // this PC's monitor and what someone else agreed to stay behind
+        assert_eq!(f["boolSettings"], json!([a["boolSettings"][0]]));
+        assert_eq!(f["stringSettings"], json!([a["stringSettings"][0]]));
+        let sens = first(&a, &["sens"]);
+        assert_eq!((sens["floatSettings"].as_array().unwrap().len(), sens.get("actionMappings")), (1, None));
+    }
+
+    #[test]
+    fn only_a_clear_answer_means_no_settings() {
+        assert!(read_cloud(&json!({"type": "x", "data": ""})).unwrap().is_none());
+        assert!(read_cloud(&json!({"type": "x"})).unwrap().is_none());
+        assert!(read_cloud(&json!({"data": encode_blob(&json!({"a": 1})).unwrap()})).unwrap().is_some());
+        let said = |status, code: &str| never_stored(&Err { msg: String::new(), status, retry: 0, code: code.into() });
+        assert!(said(404, "PLAYER_PREFERENCE_NOT_FOUND") && said(400, "PLAYER_PREFERENCE_NOT_FOUND"));
+        assert!(!said(404, "SERVER_ENDPOINT_NOT_FOUND") && !said(400, "INVALID_PLAYER_PREFERENCES_TYPE") && !said(404, ""));
+        // an empty or broken reply must never lead to a write
+        assert!(read_cloud(&Value::Null).is_err() && read_cloud(&json!({"data": 5})).is_err() && read_cloud(&json!({"data": "!"})).is_err());
+    }
+
+    #[test]
+    fn the_default_save_only_goes_onto_a_new_account() {
+        use std::cell::Cell;
+        let run = |answers: Vec<R<bool>>| {
+            let (left, wrote) = (std::cell::RefCell::new(answers.into_iter()), Cell::new(false));
+            let r = only_if_new(|| left.borrow_mut().next().unwrap(), || {
+                wrote.set(true);
+                Ok("done".into())
+            });
+            (r.map_err(|e| e.msg), wrote.get())
+        };
+        assert_eq!(run(vec![Ok(true), Ok(true)]), (Ok(Some("done".into())), true));
+        assert_eq!(run(vec![Ok(false)]), (Ok(None), false)); // it has settings
+        assert_eq!(run(vec![Ok(true), Ok(false)]), (Ok(None), false)); // it does after all
+        assert!(matches!(run(vec![err("no answer")]), (Err(_), false)));
+        assert!(matches!(run(vec![Ok(true), err("no answer")]), (Err(_), false)));
+    }
+
+    #[test]
+    fn the_default_is_found_by_account_and_name() {
+        let x = |id: &str, puuid: &str, label: &str, auto| Snap {
+            path: PathBuf::new(), id: id.into(), label: label.into(), puuid: puuid.into(), account: String::new(), created: String::new(), auto, video: true,
+        };
+        let d = json!({"puuid": "a", "label": "Main"});
+        assert!(is_default(&x("1", "a", "Main", false), &d) && is_default(&x("2", "a", "main ", false), &d)); // saved again
+        assert!(!is_default(&x("1", "b", "Main", false), &d) && !is_default(&x("1", "a", "other", false), &d) && !is_default(&x("1", "a", "Main", true), &d));
+        assert!(!is_default(&x("1", "", "", false), &Value::Null));
+    }
+
+    /// Only reads. The signed-in account has settings, so neither look may call it new.
+    #[test]
+    #[ignore = "needs a signed-in Riot Client"]
+    fn live_account_with_settings_isnt_new() {
+        let s = get_session().unwrap();
+        assert!(get_cloud(&s).unwrap().is_some());
+        assert!(!account_config_dirs(&s.puuid).is_empty());
+        // Riot names what went wrong, and a wrong address isn't an empty account
+        let e = pp_call(&s, "GET", &format!("getNothing/{SETTINGS_TYPE}"), None).unwrap_err();
+        assert_eq!((e.status, e.code.as_str(), never_stored(&e)), (404, "SERVER_ENDPOINT_NOT_FOUND", false));
+    }
+
+    #[test]
+    fn video_goes_into_a_folder_that_isnt_there_yet() {
+        let d = std::env::temp_dir().join(format!("valset-video-{}", std::process::id()));
+        let from = d.join("save/old-id-eu/WindowsClient");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join(VIDEO_FILE), "[a]\nb=1").unwrap();
+        let to = d.join("Config/new-id-eu");
+        assert_eq!(copy_video(&d.join("save"), "new-id", vec![to.clone()]).unwrap(), Ok(1));
+        assert_eq!(std::fs::read_to_string(to.join("WindowsClient").join(VIDEO_FILE)).unwrap(), "[a]\nb=1");
+        assert!(copy_video(&d.join("save"), "new-id", vec![]).unwrap().is_err());
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

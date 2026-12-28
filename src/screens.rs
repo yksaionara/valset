@@ -1,6 +1,7 @@
 //! Drawing the screens: type and one colour, on a window that's always the same size, so every
 //! position here is fixed. Lists slide their highlight, numbers count up, and new things fade in.
 use crate::anim::{ease_in_out, ease_out, lerp};
+use crate::deceive::{self, State};
 use crate::gfx::{Align::*, Face::*, *};
 use crate::images::Fit;
 use crate::live::{short_name, Kind, ARM_SECONDS};
@@ -68,8 +69,9 @@ fn stats(p: &Player) -> [Stat; 3] {
         Stat { name, value, col }
     };
     [
-        stat("K/D", p.kd, 1.2, 0.95, true),
-        stat("Headshot %", p.hs.map(|x| x as f64), 28.0, 15.0, true),
+        // no colour until enough games are in to call it good or bad
+        stat("K/D", p.kd, 1.2, 0.95, !p.early),
+        stat("Headshot %", p.hs.map(|x| x as f64), 28.0, 15.0, !p.early),
         stat("Win %", p.wr.map(|x| x as f64), 55.0, 45.0, p.games >= 5),
     ]
 }
@@ -413,6 +415,9 @@ impl Ui {
         if self.view.connected == Some(false) {
             side.push(("offline", pal().text, Act::Go(Tab::Live), self.view.message.clone()));
         }
+        if self.demo.is_none() && deceive::state() == State::Offline {
+            side.push(("hidden", pal().blue, Act::Appear, "Friends see you as offline. Click to show you're on".into()));
+        }
         if let Some((label, tip)) = &up {
             side.push((label.as_str(), pal().blue, Act::Update, tip.clone()));
         }
@@ -658,7 +663,8 @@ impl Ui {
             self.cv.text(&s.show(f), nr, size, if i == 0 { Bold } else { Text }, s.col, Right);
             self.hit(nr, act.clone(), {
                 let over = if i == 2 { format!("this act, {} games", p.games) } else {
-                    let last = format!("last {} ranked games", p.recent.len());
+                    let more = if p.early { " so far, more on the way" } else { "" };
+                    let last = format!("last {} ranked games{more}", p.recent.len());
                     let whole = |a: &Tally| match i {
                         0 => Some(format!("{:.2}", a.k as f64 / a.d.max(1) as f64)),
                         _ => pct(a.head, a.hits).map(|h| format!("{h}%")),
@@ -875,6 +881,12 @@ impl Ui {
             let beat = 0.65 + 0.35 * (self.anim.wave(1.6) * TAU).sin();
             self.cv.logo(x, y, s, beat);
             self.wrap(&t, rect(x, y + 5 * s + self.d(28.0), self.d(520.0), a.h), 16.0, pal().text);
+            if v.connected == Some(false) && !v.game_open {
+                self.buttons(x + self.d(8.0), y + 5 * s + self.d(84.0), &[
+                    ("open riot client", pal().blue, true, Act::Client, "Opens it, or wakes it up"),
+                    ("open and appear offline", pal().text, false, Act::Hide, "Friends won't see you're on"),
+                ]);
+            }
             return;
         }
         let Some(s) = v.session else { return self.waiting(rect(x, a.y, a.w, self.d(60.0)), 0) };
@@ -978,6 +990,11 @@ impl Ui {
         }
         let bw = self.button_w("refresh");
         self.button(rect(a.w - self.d(M) - bw + self.d(8.0), a.bottom() - self.d(34.0), bw, self.d(26.0)), "refresh", pal().dim, false, Act::Refresh, "Look for new games (R)");
+        // while hidden, the label at the top switches it
+        if self.demo.is_some() || matches!(deceive::state(), State::Off | State::Online) {
+            let hw = self.button_w("appear offline");
+            self.button(rect(a.w - self.d(M) - bw - hw, a.bottom() - self.d(34.0), hw, self.d(26.0)), "appear offline", pal().dim, false, Act::Appear, "Friends won't see you're on. Riot chat runs through valset, like Deceive");
+        }
     }
 
     // ---- you
@@ -1231,6 +1248,11 @@ impl Ui {
         if sel > 0 {
             bar.push(("load", pal().blue, false, Act::Open, "Put these settings on your account (Enter)"));
             bar.push(("delete", pal().text, false, Act::Delete, "Del"));
+            if let Some(x) = rows.get(sel - 1).filter(|x| !x.auto) {
+                let on = self.default_save(x);
+                let tip = if on { "Stop loading it by itself (D)" } else { "Load it by itself when you sign in to an account that never opened VALORANT (D)" };
+                bar.push((if on { "default: on" } else { "make default" }, if on { pal().blue } else { pal().text }, on, Act::Default, tip));
+            }
         }
         if l.can_undo {
             bar.push(("undo load", pal().text, false, Act::Undo, "Put your settings back how they were before the last load (U)"));
@@ -1255,6 +1277,9 @@ impl Ui {
             if s.puuid != l.puuid {
                 under += &format!(", from {}", s.account);
             }
+            if self.default_save(s) {
+                under += ", loads by itself on new accounts";
+            }
             self.lines(m, r, w, (s.title(), if s.auto { pal().dim } else { pal().text }), (&under, pal().dim), k);
         }
         self.cv.clip(a);
@@ -1272,6 +1297,12 @@ impl Ui {
                 "Hotkey" if self.hotkey.failed.load(Ordering::SeqCst) => (format!("{} is taken", self.hotkey_label()), pal().text),
                 "Hotkey" => (self.hotkey_label().to_string(), pal().text),
                 "Look" => (pal().name.to_lowercase(), pal().blue),
+                "Appear offline" => match if self.demo.is_some() { State::Off } else { deceive::state() } {
+                    State::Off => ("off".into(), pal().dim),
+                    State::Starting => ("starting".into(), pal().text),
+                    State::Offline => ("on".into(), pal().blue),
+                    State::Online => ("showing online".into(), pal().text),
+                },
                 _ => (String::new(), pal().dim),
             };
             let w = self.cv.width(&t, size, Bold);
@@ -1317,12 +1348,13 @@ impl Ui {
             }
             Dialog::Load { title, diff, on, .. } => {
                 let names = ["sensitivity", "crosshair", "keybinds", "audio", "general", "video"];
-                let changes = |i: usize| diff.as_ref()?.as_ref().ok()?.get(i).map(|x| x.1);
+                let changes = |i: usize| diff.as_ref()?.as_ref().ok()?.parts.get(i).map(|x| x.1);
                 parts.extend((0..6).map(|i| (names[i], on[i], changes(i))));
                 let any = (0..6).any(|i| changes(i).flatten().unwrap_or(0) > 0);
                 match diff {
                     None => (title.clone(), "checking what would change...".into(), pal().dim),
                     Some(Err(e)) => (title.clone(), format!("couldn't compare: {}", e.msg), pal().text),
+                    Some(Ok(d)) if d.fresh => (title.clone(), "this account's first settings: nothing to undo to".into(), pal().dim),
                     Some(Ok(_)) if any => (title.clone(), "backed up first, so you can undo".into(), pal().dim),
                     Some(Ok(_)) => (title.clone(), "same as your settings now".into(), pal().blue),
                 }
@@ -1367,6 +1399,8 @@ impl Ui {
             Dialog::Confirm { act: Act::Delete, .. } => ("delete (y)", true),
             Dialog::Confirm { act: Act::Undo, .. } => ("undo", false),
             Dialog::Confirm { act: Act::Clear, .. } => ("clear", false),
+            Dialog::Confirm { act: Act::Quit, .. } => ("quit", false),
+            Dialog::Confirm { act: Act::Hide, .. } => ("restart it", false),
             Dialog::Confirm { .. } => ("yes", false),
             Dialog::Input { then: Then::Search, .. } => ("search", false),
             Dialog::Input { .. } => ("save", false),
@@ -1538,7 +1572,7 @@ mod tests {
         shot(&ui, "armed");
         ui.view.armed_until = 0.0;
 
-        let parts = vec![("sens", Some(0)), ("crosshair", Some(3)), ("keybinds", Some(12)), ("audio", Some(0)), ("general", Some(1)), ("video", None)];
+        let parts = crate::saves::Diff { parts: vec![("sens", Some(0)), ("crosshair", Some(3)), ("keybinds", Some(12)), ("audio", Some(0)), ("general", Some(1)), ("video", None)], fresh: false };
         let load = |diff| Dialog::Load { id: "x".into(), title: "Load \"main\" onto You?".into(), diff, on: [false, true, true, false, true, false], touched: false };
         for t in TABS {
             ui.tab = t;
@@ -1589,6 +1623,10 @@ mod tests {
             if t == Tab::Saves {
                 ui.saves = Some(crate::saves::Listing { account: Some("You#one".into()), puuid: "a".into(), saves: saves.clone(), can_undo: true });
                 ui.sel[ui.ti()] = 1;
+                step(&mut ui, 1.0);
+                shot(&ui, "saves_no_default");
+                ui.prefs["default_save"] = serde_json::json!({"puuid": "b", "label": "low sens"});
+                ui.sel[ui.ti()] = 2;
             }
             step(&mut ui, 1.0);
             shot(&ui, n);
@@ -1634,6 +1672,10 @@ mod tests {
         step(&mut ui, 1.0);
         shot(&ui, "menu");
         (ui.view.connected, ui.view.message) = (Some(false), "Riot Client isn't running. Open it and log in.".into());
+        ui.view.game_open = false; // so it offers to open the client
+        for u in scales {
+            draw(&mut ui, u);
+        }
         step(&mut ui, 1.0);
         shot(&ui, "offline");
         // the first simulated match ranks you up

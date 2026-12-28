@@ -114,11 +114,13 @@ impl Fill {
         *n >= TRIES
     }
 
-    /// `lists`: can more history be asked for now? If not, carry on with the games already listed.
-    fn next(&self, lists: bool) -> Step {
+    /// `lists`: can more history be asked for now? `blocked`: did Riot say to wait with those? If so,
+    /// carry on with the games already listed: K/D and HS% come from them.
+    fn next(&self, lists: bool, blocked: bool) -> Step {
         let one = |id: &String| self.p.get(id);
-        if let Some((id, _)) = self.who.iter().find(|(id, _)| one(id).is_none_or(|o| o.any.is_none())) {
-            return Step::Any(id.clone());
+        let any = self.who.iter().find(|(id, _)| one(id).is_none_or(|o| o.any.is_none())).map(|(id, _)| Step::Any(id.clone()));
+        if any.is_some() && !blocked {
+            return any.unwrap_or(Step::Idle);
         }
         // if two teammates ever queued together, that game is in both their lists
         let mut shared: HashMap<(&str, &str), (i64, Vec<&String>)> = HashMap::new();
@@ -142,7 +144,7 @@ impl Fill {
         // everyone's newer games before anyone's older ones
         match ready().filter(|(_, o)| o.at < o.list.len()).min_by_key(|(_, o)| o.at) {
             Some((id, o)) => Step::Game(id.clone(), o.list[o.at].mid.clone()),
-            None => page.unwrap_or(Step::Idle),
+            None => page.or(any).unwrap_or(Step::Idle),
         }
     }
 }
@@ -155,7 +157,7 @@ fn line(d: &Match, id: &str) -> Option<Line> {
 
 /// Do the next thing. Returns how many milliseconds to wait before the one after.
 pub fn step(fill: &Mutex<Fill>, api: &dyn Api, t: &Tables, told: &dyn Fn(&str, News)) -> u64 {
-    let (next, mid) = { let f = lock(fill); (f.next(api.room(true)), f.mid.clone()) };
+    let (next, mid) = { let f = lock(fill); (f.next(api.room(true), api.blocked()), f.mid.clone()) };
     let mut news = vec![];
     match next {
         Step::Idle => {
@@ -212,6 +214,10 @@ pub fn step(fill: &Mutex<Fill>, api: &dyn Api, t: &Tables, told: &dyn Fn(&str, N
                 Err(_) if f.failed(&format!("page {id}")) => f.p.entry(id.clone()).or_default().listed = true,
                 Err(_) => {}
             }
+            // no ranked games at all, or Riot wouldn't list them: nothing to wait for
+            if f.p.get(&id).is_some_and(|o| o.listed && o.list.is_empty()) {
+                news.push((id.clone(), News::Stats(Recent { full: true, ..Default::default() })));
+            }
             // nothing more this act after all
             if let Some(o) = f.p.get_mut(&id).filter(|o| o.listed && o.at > RECENT && o.at == o.list.len()) {
                 o.sum.done = true;
@@ -257,8 +263,10 @@ pub fn step(fill: &Mutex<Fill>, api: &dyn Api, t: &Tables, told: &dyn Fn(&str, N
             }
             let n = one.list.len();
             (one.sum.total, one.sum.done) = (n, one.at == n && one.listed);
-            if one.at == n.min(RECENT) {
-                let r = Recent { full: true, ..recent(one.games.clone(), one.mates.clone()) };
+            // the numbers show from the first few games on, and settle once all RECENT are in
+            let full = one.at == n.min(RECENT);
+            if full || one.at >= FORM && one.at < RECENT {
+                let r = Recent { full, ..recent(one.games.clone(), one.mates.clone()) };
                 news.push((id.clone(), News::Stats(r)));
             }
             if n > RECENT && one.at >= RECENT && (one.at % 5 == 0 || one.at == n) {
@@ -359,12 +367,50 @@ mod tests {
         assert_eq!(step(&f, &api, &Tables::default(), &|_, _| ()), 300);
         api.full.store(false, Ordering::Relaxed);
         assert_eq!(step(&f, &api, &Tables::default(), &|_, _| ()), 0);
-        assert!(matches!(lock(&f).next(true), Step::Game(..)));
+        assert!(matches!(lock(&f).next(true, false), Step::Game(..)));
         // more to list, but not now: the games already listed go on
         lock(&f).p.get_mut("fill-b").unwrap().listed = false;
-        assert!(matches!(lock(&f).next(true), Step::Page(..)));
-        assert!(matches!(lock(&f).next(false), Step::Game(..)));
-        assert_eq!(lock(&f).at("another").next(true), Step::Idle);
+        assert!(matches!(lock(&f).next(true, false), Step::Page(..)));
+        assert!(matches!(lock(&f).next(false, false), Step::Game(..)));
+        assert_eq!(lock(&f).at("another").next(true, false), Step::Idle);
+    }
+
+    #[test]
+    fn numbers_show_before_every_game_is_in() {
+        let _ = std::fs::remove_file(saved_at("fill-c"));
+        let api = fake::Fake {
+            act: 1000,
+            ranked: HashMap::from([("fill-c".into(), hist((0..20).map(|i| (format!("c{i}"), 5000 - i as i64))))]),
+            matches: (0..20).map(|i| (format!("c{i}"), Match { players: vec![seat("fill-c", "p", 20)], ..Default::default() })).collect(),
+            ..Default::default()
+        };
+        let f = Mutex::new(Fill::default());
+        lock(&f).at("now").first("fill-c", None, 0);
+        lock(&f).who = vec![("fill-c".into(), "Blue".into())];
+        let seen = Mutex::new(vec![]);
+        while step(&f, &api, &Tables::default(), &|_, n| if let News::Stats(s) = n { lock(&seen).push((s.games.len(), s.kd, s.full)) }) != 500 {}
+        let seen = seen.into_inner().unwrap();
+        assert_eq!((seen[0], *seen.last().unwrap()), ((FORM, Some(2.0), false), (RECENT, Some(2.0), true)));
+        let _ = std::fs::remove_file(saved_at("fill-c"));
+    }
+
+    #[test]
+    fn no_ranked_games_stops_loading() {
+        // one has none; for the other Riot never answers with a list
+        let api = fake::Fake { act: 1000, ranked: HashMap::from([("none".into(), vec![])]), ..Default::default() };
+        let f = Mutex::new(Fill::default());
+        lock(&f).at("now").first("none", None, 0);
+        let got = run(&f, &api, &["none"]);
+        assert!(got["none"].stats.as_ref().is_some_and(|s| s.full && s.kd.is_none()));
+    }
+
+    #[test]
+    fn games_go_on_while_riot_blocks_lists() {
+        let f = Mutex::new(Fill::default());
+        lock(&f).at("now").first("x", Some(hist([("g".to_string(), 5)].into_iter())), 0);
+        lock(&f).who = vec![("x".into(), "Blue".into())];
+        assert_eq!(lock(&f).next(true, false), Step::Any("x".into()));
+        assert_eq!(lock(&f).next(true, true), Step::Game("x".into(), "g".into()));
     }
 
     #[test]

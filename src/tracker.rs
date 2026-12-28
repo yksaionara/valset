@@ -103,7 +103,7 @@ pub struct Recent {
     pub games: Vec<Game>,
     pub mates: HashSet<String>,
     pub main: Option<String>,
-    pub full: bool, // all RECENT are in (or all they have): K/D and HS% only show then, so they never change
+    pub full: bool, // all RECENT are in (or all they have): K/D and HS% don't change any more
 }
 
 /// Everything they did in their ranked games this act, as far as it's been loaded.
@@ -241,6 +241,7 @@ pub struct Player {
     pub level: Option<i64>,
     pub loading: bool,
     pub stats_loading: bool,
+    pub early: bool, // K/D and HS% are from fewer games than they will be
     pub rank: Option<Rank>,
     pub brink: Option<Brink>,
     pub shields: i64,
@@ -450,7 +451,7 @@ fn smurf(p: &Player, t: &Tables) -> Option<String> {
         }
     }
     // fifteen games is enough to tell, three isn't
-    if p.recent.len() >= 5 {
+    if p.recent.len() >= 5 && !p.early {
         let n = p.recent.len();
         let kd = p.kd.unwrap_or(0.0);
         let acs = p.recent.iter().map(|g| g.acs).sum::<i64>() / n as i64;
@@ -485,7 +486,7 @@ fn score(p: &Player) -> Option<f64> {
         return None;
     }
     let mut s = tier as f64;
-    if let Some(kd) = p.kd {
+    if let Some(kd) = p.kd.filter(|_| !p.early) {
         s += ((kd - 1.0) * 3.0).clamp(-2.0, 2.0);
     }
     if let Some(wr) = p.wr.filter(|_| p.games >= 5) {
@@ -533,12 +534,10 @@ pub fn board(s: &Snap, t: &Tables, memo: impl Fn(&str) -> Memo) -> Board {
             let m = prof.mmr.clone().flatten();
             let agent = t.agent(&p.agent);
             let hidden = p.incognito && !me;
-            // K/D and HS% are their last RECENT games, shown once all are in and fixed for the match;
-            // the whole act is only shown on hover, since it takes minutes to add up
-            let mut st = prof.stats.clone().unwrap_or_default();
-            if !st.full {
-                (st.kd, st.hs) = (None, None);
-            }
+            // K/D and HS% are their last RECENT games. Riot takes minutes to hand all of those out for
+            // ten players, so they show from the first few on and settle as the rest come in
+            let st = prof.stats.clone().unwrap_or_default();
+            let early = !st.full && !st.games.is_empty();
             let mut row = Player {
                 puuid: p.puuid.clone(),
                 me,
@@ -552,7 +551,8 @@ pub fn board(s: &Snap, t: &Tables, memo: impl Fn(&str) -> Memo) -> Board {
                 agent_icon: agent.and_then(|a| a.icon.clone()),
                 level: p.level,
                 loading: prof.mmr.is_none(),
-                stats_loading: !prof.stats.as_ref().is_some_and(|s| s.full),
+                stats_loading: !st.full && !early,
+                early,
                 rank: m.as_ref().map(|m| rank(t, m.tier, m.rr)),
                 brink: m.as_ref().and_then(brink),
                 shields: m.as_ref().map_or(0, |m| m.shields),

@@ -22,6 +22,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const ARM_SECONDS: f64 = 3.0; // the second hotkey press must come within this
 const SESSION_TRIES: u32 = 24; // Riot can take a few minutes to list a finished match
+const SIGN_IN: f64 = 45.0 * 60.0; // a sign-in works for about an hour, whatever happens to the Riot Client
 const RANKS_AGAIN: f64 = 180.0; // Riot can be late with someone's last game, so ranks are read again
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -38,6 +39,7 @@ pub enum Kind {
 pub struct View {
     pub connected: Option<bool>, // None while still looking
     pub message: String,
+    pub account: String, // who's signed in
     pub game_open: bool,
     pub board: Option<Arc<Board>>,
     pub score: Option<(i64, i64)>, // rounds so far, your team's first
@@ -51,6 +53,7 @@ pub struct View {
 struct State {
     api: Option<Arc<dyn Api>>,
     api_made: f64,
+    api_again: f64, // the client didn't answer mid-game: carry on with this sign-in until then
     // this match
     cur: Option<Current>,
     cache: HashMap<String, Prof>,
@@ -144,9 +147,9 @@ impl Live {
             let wait = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| me.fill_tick())).unwrap_or(3000);
             std::thread::sleep(Duration::from_millis(wait));
         });
+        spawn(warm_up); // on its own: connecting doesn't need the names and pictures
         let me = l.clone();
         spawn(move || {
-            warm_up();
             loop {
                 let wait = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| me.tick())).unwrap_or(3.0);
                 std::thread::sleep(Duration::from_secs_f64(wait));
@@ -170,11 +173,21 @@ impl Live {
         {
             let st = lock(&self.st);
             // tokens last about an hour; a fresh session every few minutes keeps them valid
-            if let Some(a) = st.api.as_ref().filter(|_| now() - st.api_made < max_age) {
+            if let Some(a) = st.api.as_ref().filter(|_| now() - st.api_made < max_age || now() < st.api_again) {
                 return Ok(a.clone());
             }
         }
-        let a = self.back.connect()?;
+        let a = match self.back.connect() {
+            Ok(a) => a,
+            Err(e) => {
+                // mid-game the client can hang for a moment: the sign-in from before still works
+                let mut st = lock(&self.st);
+                let old = st.api.clone().filter(|_| now() - st.api_made < SIGN_IN && self.back.game_running());
+                let Some(old) = old else { return Err(e) };
+                st.api_again = now() + 15.0;
+                return Ok(old);
+            }
+        };
         let mut st = lock(&self.st);
         if st.api.as_ref().is_none_or(|old| old.session().puuid != a.session().puuid) {
             if st.api.is_some() {
@@ -185,6 +198,12 @@ impl Live {
             }
             st.new_match();
         }
+        let mut v = lock(&self.view);
+        if v.account != a.session().puuid {
+            v.account = a.session().puuid.clone();
+            wake();
+        }
+        drop(v);
         st.api = Some(a.clone());
         st.api_made = now();
         Ok(a)
@@ -225,16 +244,19 @@ impl Live {
     }
 
     fn lost(&self, e: Err, game: bool) -> f64 {
-        lock(&self.st).api = None;
+        {
+            let mut st = lock(&self.st);
+            (st.api, st.api_again) = (None, 0.0);
+        }
         self.set_status(false, &e.msg, game);
-        3.0
+        1.0 // only this PC is asked, so looking often is free
     }
 
     /// One look at what's going on. Returns how many seconds to wait before the next.
     fn tick(self: &Arc<Self>) -> f64 {
         let game = self.back.game_running();
-        // game closed: only re-check who's signed in once a minute
-        let api = match self.api(if game { 300.0 } else { 60.0 }) {
+        // game closed: you may switch accounts, so check who's signed in often
+        let api = match self.api(if game { 300.0 } else { 10.0 }) {
             Ok(a) => a,
             Err(e) => {
                 self.set_board(None);
@@ -258,6 +280,7 @@ impl Live {
         }
         match self.match_tick(&api) {
             Ok(w) => w,
+            Err(e) if e.status == BLIP => 1.5, // the board stays as it is
             Err(e) => self.lost(e, game),
         }
     }
@@ -657,6 +680,40 @@ mod tests {
         fn game_running(&self) -> bool { false }
         fn client(&self, _: &str) -> Option<Client> { None }
         fn party_ids(&self) -> HashMap<String, String> { HashMap::new() }
+    }
+
+    /// Signs in once, then the Riot Client stops answering.
+    struct Hangs {
+        game: AtomicBool,
+        tries: AtomicU32,
+    }
+    impl Backend for Hangs {
+        fn connect(&self) -> R<Arc<dyn Api>> {
+            if self.tries.fetch_add(1, Ordering::SeqCst) == 0 { Ok(Arc::new(fake::Fake::default())) } else { err("busy") }
+        }
+        fn game_running(&self) -> bool { self.game.load(Ordering::SeqCst) }
+        fn client(&self, _: &str) -> Option<Client> { None }
+        fn party_ids(&self) -> HashMap<String, String> { HashMap::new() }
+    }
+
+    #[test]
+    fn a_client_that_hangs_mid_game_changes_nothing() {
+        let back = Arc::new(Hangs { game: AtomicBool::new(true), tries: AtomicU32::new(0) });
+        let l = Live {
+            back: back.clone(),
+            view: Mutex::default(),
+            st: Mutex::default(),
+            ranks: Mutex::new(pool(0)),
+            stats: Mutex::new(pool(0)),
+            fill: Mutex::default(),
+            friends: Mutex::default(),
+        };
+        assert!(l.api(300.0).is_ok());
+        assert!(l.api(0.0).is_ok() && l.api(0.0).is_ok()); // too old, but still good
+        assert_eq!(back.tries.load(Ordering::SeqCst), 2); // and it isn't asked again right away
+        lock(&l.st).api_again = 0.0;
+        back.game.store(false, Ordering::SeqCst);
+        assert!(l.api(0.0).is_err()); // the game is closed: signed out means signed out
     }
 
     #[test]
