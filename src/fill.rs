@@ -324,6 +324,7 @@ mod tests {
 
     #[test]
     fn adds_up_the_whole_act() {
+        let _ = std::fs::remove_file(saved_at("fill-a")); // another test can move the data folder mid-run, leaving this behind
         // 60 games this act and 20 from before: 2.0 K/D in the newest RECENT, 1.0 in the rest
         let id = |i: usize| format!("g{i}");
         let api = fake::Fake {
