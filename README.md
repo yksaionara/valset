@@ -14,6 +14,7 @@ A live VALORANT match tracker plus a settings saver, in one small window made to
 - **Tray score:** tonight's RR next to the clock.
 - **Dodge:** a button in agent select, plus a hotkey that works from inside the game.
 - **Settings saves:** save and load your settings per Riot account, without opening, closing and reopening the game. Before a load it shows exactly what would change.
+- **Appear offline:** friends don't see you're on or in a game, the way [Deceive](https://github.com/molenzwiebel/deceive) does it, built in.
 - **Updates itself** from this repo's releases, every time it starts.
 - **Looks:** six to pick from in Options, from the original monospaced one to big, high-contrast type.
 - **Whole loadouts:** pick a player and press **L** (or click **loadout**) for every gun's skin and buddy, their card and sprays.
@@ -51,7 +52,7 @@ The window has one size, picked so all ten players and one player's details fit 
 
 Your team is on top, the enemy team under it. Every row has the player's agent, name, rank, RR, K/D, headshot %, win %, whether they won or lost their last 3 ranked games (newest first), and their Vandal and Phantom. Default guns are grey.
 
-K/D and headshot % are from their **last 15 ranked games**, and win % is for their whole act. Riot has no total for K/D and headshots, so valset downloads each game: 15 is about what fits in agent select for your team, and by the first rounds for the enemy. The numbers show once all 15 are in and don't change after that. Their whole act keeps adding up in the background: hover K/D or headshot % to see it. Players you've met before load faster. Blue numbers are good, grey ones are bad. Your own name is blue.
+K/D and headshot % are from their **last 15 ranked games**, and win % is for their whole act. Riot has no total for K/D and headshots, so valset downloads each game: Riot hands out about 55 of those every two minutes, so a full lobby takes a few minutes. The numbers show from a player's first 3 games, without a colour, and settle as the rest come in (hover to see how many are in). Their whole act keeps adding up in the background: hover K/D or headshot % to see it. Players you've met before load faster. Blue numbers are good, grey ones are bad. Your own name is blue.
 
 The bottom of the window shows everything about one player: rank progress, last matches, how many of their last 10 they won, the names of their skins, and buttons to write a note or mark them. That's you until you **click a player**. **Hover** anything for a short explanation. Messages show on the bottom line, so they never cover anything.
 
@@ -93,6 +94,7 @@ The five tabs are **Live**, **You**, **Players**, **Saves** and **Options**. Eve
 | `T` | Tag the picked player: good → avoid → none |
 | `D` | Dodge (ranked agent select only, asks Y to confirm) |
 | `Del` | Delete the highlighted save, or clear a player's note and tag |
+| `D` | On a save: make it the default, or stop |
 | `U` | Undo the last load (Saves) |
 | `/` | Search players (Players) |
 | `R` | Refresh your session (Live, between matches) |
@@ -141,6 +143,15 @@ In agent select, press **D** and then **Y**, or press the hotkey (default **Ctrl
 
 Dodging gets Riot's normal penalty: **you lose RR in competitive and get a queue cooldown**, the same as quitting agent select any other way.
 
+### Appear offline
+
+Click **open and appear offline** when the Riot Client is closed, or **appear offline** in the menus (it's in **Options** too). The Riot Client restarts by itself, so close VALORANT first. After that **hidden** shows at the top: click it to switch between offline and online, no restart needed.
+
+- Lobby and match chat work as normal, and you can invite friends. They can't invite you while you're hidden.
+- Riot chat runs through valset while you're hidden, so keep it open (the tray is fine). If it restarts, chat reconnects by itself.
+- It only counts for that run of the Riot Client. Opened any other way, friends see you as usual.
+- It works like [Deceive](https://github.com/molenzwiebel/deceive) by molenzwiebel and uses the certificate and address that project provides (`mln.cx` and `deceive-localhost.molenzwiebel.xyz`, which leads back to your own PC). If those go away, this stops working until valset is updated.
+
 ### Updates
 
 Every time valset starts it checks this repo's [releases](https://github.com/yksaionara/valset/releases) (one small request to GitHub). When a newer one is out it installs it straight away: it downloads the new `valset.exe`, checks it against the SHA-256 checksum GitHub lists for it, swaps it in and restarts. The top bar shows how far along it is. Your saves and options are untouched. If anything fails, the old exe stays as it was and **update** at the top tries again. Offline, it carries on with the version you have.
@@ -152,6 +163,10 @@ Every time valset starts it checks this repo's [releases](https://github.com/yks
 **Load:** close VALORANT, pick a save and click **Load**. valset lists each part (sensitivity, crosshair, keybinds, audio, general, video) with how many settings would change, and ticks just the parts that differ. Click a part to change that, then confirm. Your current settings are backed up first, and **U** undoes the load (the backup is kept for your last load only).
 
 **One save per name:** saving an account again under the same name replaces the old save instead of adding a copy. Automatic backups work the same way: one per account, listed as *Before your last load*.
+
+**An account that never opened VALORANT:** sign in to it in the Riot Client and load a save. valset stores the settings at Riot and makes the account's video folder on this PC, so there's no need to open the game first. There's nothing to back up, so that first load can't be undone.
+
+**A default save:** pick a save and click **make default** (D). When you sign in to an account that never opened VALORANT, valset loads that save onto it by itself, as long as VALORANT is closed. An account that already has settings at Riot, or a VALORANT folder on this PC, is never touched. Saving again under the same name keeps it the default.
 
 **Copy settings from one account to another:** save on account 1, switch to account 2 in the Riot Client, and load it. Saves from other accounts say which account they came from.
 
@@ -191,6 +206,7 @@ To build on your own PC, run `.\build.ps1`. It puts `valset.exe` and `valset-set
 - Your saves stay on your PC in the `profiles` folder next to valset.exe. Nothing gets uploaded anywhere apart from your own Riot settings.
 - valset never asks for your password. It uses the login the Riot Client already has.
 - Names and pictures come from the public [valorant-api.com](https://valorant-api.com). Players who hide their name in game show up as their agent here too.
+- After you close the Riot Client's window it can stay in the background, signed out of everything. valset says it's asleep, and **open riot client** wakes it.
 - If the Riot Client has been running for days it can lose its sign-in while the game keeps working. valset then says so. Sign in to the Riot Client again (or restart it) to fix it.
 - It's Windows only.
 - This is a fan project and isn't made or endorsed by Riot Games. Use it at your own risk.

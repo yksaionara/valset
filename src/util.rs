@@ -16,21 +16,22 @@ pub struct Err {
     pub msg: String,
     pub status: u16,
     pub retry: u64, // seconds the server asked us to wait
+    pub code: String, // Riot's own name for what went wrong, if it gave one
 }
 pub type R<T> = Result<T, Err>;
 
 pub fn err<T>(msg: impl Into<String>) -> R<T> {
-    Err(Err { msg: msg.into(), status: 0, retry: 0 })
+    Err(Err { msg: msg.into(), status: 0, retry: 0, code: String::new() })
 }
 
 impl From<std::io::Error> for Err {
     fn from(e: std::io::Error) -> Self {
-        Err { msg: e.to_string(), status: 0, retry: 0 }
+        Err { msg: e.to_string(), status: 0, retry: 0, code: String::new() }
     }
 }
 impl From<serde_json::Error> for Err {
     fn from(e: serde_json::Error) -> Self {
-        Err { msg: format!("couldn't read that data: {e}"), status: 0, retry: 0 }
+        Err { msg: format!("couldn't read that data: {e}"), status: 0, retry: 0, code: String::new() }
     }
 }
 
@@ -112,7 +113,7 @@ pub fn when(ms: i64) -> String {
 
 pub type Headers = Vec<(String, String)>;
 
-fn agent(local: bool) -> &'static ureq::Agent {
+pub fn agent(local: bool) -> &'static ureq::Agent {
     static NET: OnceLock<ureq::Agent> = OnceLock::new();
     static LOCAL: OnceLock<ureq::Agent> = OnceLock::new();
     let build = |local: bool| {
@@ -122,7 +123,9 @@ fn agent(local: bool) -> &'static ureq::Agent {
             tls.danger_accept_invalid_certs(true).danger_accept_invalid_hostnames(true);
         }
         ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(20))
+            // the Riot Client answers at once or it's busy starting: better to ask again than to wait
+            .timeout(Duration::from_secs(if local { 4 } else { 20 }))
+            .timeout_connect(Duration::from_secs(if local { 1 } else { 6 }))
             .max_idle_connections_per_host(4)
             .user_agent(&format!("valset/{VERSION}"))
             .redirects(if local { 0 } else { 3 })
@@ -146,7 +149,10 @@ pub fn request(method: &str, url: &str, headers: &[(String, String)], body: Opti
         Ok(r) => Ok(r),
         Err(ureq::Error::Status(code, r)) => {
             let retry = r.header("Retry-After").and_then(|s| s.parse().ok()).unwrap_or(0);
-            Err(Err { msg: format!("The server answered HTTP {code}."), status: code, retry })
+            let mut b = vec![];
+            let _ = r.into_reader().take(64 * 1024).read_to_end(&mut b);
+            let why = serde_json::from_slice::<Value>(&b).ok().and_then(|v| Some(v["errorCode"].as_str()?.to_string()));
+            Err(Err { msg: format!("The server answered HTTP {code}."), status: code, retry, code: why.unwrap_or_default() })
         }
         Err(ureq::Error::Transport(t)) => {
             let host = url.split('/').nth(2).unwrap_or(url);
@@ -228,6 +234,24 @@ pub fn game_running() -> bool {
         }
         pid != 0
     }
+}
+
+/// Is the program with this process id still there?
+pub fn pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::System::Threading::*;
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED; // it's there, but not ours to look at
+        }
+        let on = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+        CloseHandle(h);
+        on
+    }
+}
+/// The first running program with this file name.
+pub fn process(name: &str) -> Option<u32> {
+    Some(unsafe { find_process(name) }).filter(|p| *p != 0)
 }
 
 unsafe fn find_process(name: &str) -> u32 {
