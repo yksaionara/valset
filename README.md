@@ -18,7 +18,7 @@ A live VALORANT match tracker plus a settings saver, in one small window made to
 - **Looks:** six to pick from in Options, from the original monospaced one to big, high-contrast type.
 - **Whole loadouts:** pick a player and press **L** (or click **loadout**) for every gun's skin and buddy, their card and sprays.
 - **Agent mastery and side:** each agent picture has the player's mastery level in its corner, and the top bar says whether your team starts on attack or defense.
-- **Discord status:** your map, agent and rank on your Discord profile (turn it off in Options).
+- **Discord status:** your map, live round score, agent and rank on your Discord profile, then the result after each match (turn it off in Options).
 - **Closes to the tray:** the X keeps it running next to the clock; right-click the icon to quit.
 - **Demo mode:** `valset demo` runs the whole screen on a simulated match, so you can look around without a game running.
 

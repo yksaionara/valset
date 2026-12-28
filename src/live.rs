@@ -40,6 +40,7 @@ pub struct View {
     pub message: String,
     pub game_open: bool,
     pub board: Option<Arc<Board>>,
+    pub score: Option<(i64, i64)>, // rounds so far, your team's first
     pub session: Option<Arc<Tonight>>,
     pub mine: Option<Arc<Mine>>,
     pub armed_until: f64,
@@ -197,6 +198,14 @@ impl Live {
         }
     }
 
+    fn set_score(&self, s: Option<(i64, i64)>) {
+        let mut v = lock(&self.view);
+        if v.score != s {
+            v.score = s;
+            wake();
+        }
+    }
+
     fn set_board(&self, b: Option<Board>) {
         let old = {
             let mut v = lock(&self.view);
@@ -235,10 +244,15 @@ impl Live {
         self.set_status(true, "", game);
         self.session_tick(&api);
         if !game {
+            self.set_score(None);
             self.set_board(None);
             return 3.0;
         }
-        if self.back.loop_state(&api.session().puuid).as_deref() == Some("MENUS") {
+        let client = self.back.client(&api.session().puuid);
+        if let Some(c) = &client {
+            self.set_score(c.score); // no answer: keep the last one
+        }
+        if client.is_some_and(|c| c.state == "MENUS") {
             self.set_board(None);
             return 1.0;
         }
@@ -641,7 +655,7 @@ mod tests {
     impl Backend for Off {
         fn connect(&self) -> R<Arc<dyn Api>> { err("off") }
         fn game_running(&self) -> bool { false }
-        fn loop_state(&self, _: &str) -> Option<String> { None }
+        fn client(&self, _: &str) -> Option<Client> { None }
         fn party_ids(&self) -> HashMap<String, String> { HashMap::new() }
     }
 
