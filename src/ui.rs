@@ -1,7 +1,7 @@
 //! The window's state and everything you can do in it. Screens are drawn in screens.rs.
 use crate::anim::Anim;
 use crate::demo::Demo;
-use crate::discord::{Discord, Status};
+use crate::discord::{self, Discord, Status};
 use crate::gfx::*;
 use crate::images::Images;
 use crate::live::*;
@@ -85,6 +85,7 @@ pub enum Tab {
     Saves,
     Options,
 }
+const RESULT_SECONDS: f64 = 600.0; // how long your Discord status shows the match you just finished
 pub const TABS: [Tab; 5] = [Tab::Live, Tab::You, Tab::Players, Tab::Saves, Tab::Options];
 
 #[derive(Clone, PartialEq, Debug)]
@@ -193,7 +194,9 @@ pub struct Ui {
     pub loadout: bool, // the details show the player's whole loadout
     discord: Discord,
     discord_shown: Option<Status>,
-    discord_since: (String, i64), // what the clock in your status counts from: the match, or the menus
+    discord_since: (String, i64), // what the clock in your status counts from: agent select, the match, or the menus
+    discord_played: String, // the last match you were in
+    discord_result: (String, f64), // the last match whose result was shown, and until when
     tx: Sender<Task>,
     rx: Receiver<Task>,
 }
@@ -257,6 +260,8 @@ impl Ui {
             discord: Discord::start(),
             discord_shown: None,
             discord_since: (String::new(), 0),
+            discord_played: String::new(),
+            discord_result: (String::new(), 0.0),
             tx,
             rx,
         };
@@ -374,47 +379,28 @@ impl Ui {
         if !self.flag("discord") || self.demo.is_some() || !self.view.game_open {
             return None;
         }
-        let key = self.view.board.as_ref().map_or_else(|| "menus".to_string(), |b| b.mid.clone());
+        // agent select and the match each count from their own start
+        let key = self.view.board.as_ref().map_or_else(|| "menus".to_string(), |b| format!("{} {:?}", b.mid, b.phase));
         if self.discord_since.0 != key {
             self.discord_since = (key, now() as i64);
         }
-        let since = Some(self.discord_since.1);
-        let Some(b) = self.view.board.as_ref() else {
-            let s = self.view.session.as_ref();
-            let rank = s.and_then(|s| s.rank.as_ref()).filter(|r| r.tier > 2);
-            let mut state = rank.map(|r| format!("{}, {} RR", r.name, r.rr)).unwrap_or_default();
-            if let Some(rr) = s.filter(|s| !s.games.is_empty()).and_then(|s| s.rr) {
-                state += &format!("{}{rr:+} RR tonight", if state.is_empty() { "" } else { ", " });
+        let since = self.discord_since.1;
+        let session = self.view.session.clone();
+        if let Some(b) = self.view.board.clone() {
+            if b.phase == crate::riot::Phase::Game {
+                self.discord_played = b.mid.clone();
             }
-            return Some(Status {
-                details: "In the menus".into(),
-                state,
-                small: rank.and_then(|r| r.icon.clone()),
-                small_text: rank.map(|r| r.name.clone()).unwrap_or_default(),
-                since,
-                ..Default::default()
-            });
-        };
-        let me = b.teams.iter().flat_map(|t| &t.players).find(|p| p.me);
-        let agent = me.and_then(|p| p.agent.clone());
-        let side = match b.attack { Some(true) => "attack first", Some(false) => "defense first", None => "" };
-        let (details, mut state) = if b.phase == crate::riot::Phase::Select {
-            (format!("Agent select on {}", b.map), agent.as_ref().map_or("Picking".into(), |a| format!("Picking {a}")))
-        } else {
-            (format!("{} on {}", crate::tracker::queue_name(&b.queue), b.map), agent.as_ref().map_or(String::new(), |a| format!("As {a}")))
-        };
-        if !side.is_empty() {
-            state += &format!("{}{side}", if state.is_empty() { "" } else { ", " });
+            return Some(discord::in_match(&b, session.as_deref(), self.view.score, since));
         }
-        Some(Status {
-            details,
-            state,
-            image: b.map_icon.clone(),
-            image_text: b.map.clone(),
-            small: me.and_then(|p| p.agent_icon.clone()),
-            small_text: agent.unwrap_or_default(),
-            since,
-        })
+        // the match you just played, for a while from when Riot lists it
+        let last = session.as_ref().and_then(|s| s.last.as_ref()).map(|l| &l.game).filter(|g| g.mid == self.discord_played);
+        if let Some(g) = last.filter(|g| self.discord_result.0 != g.mid) {
+            self.discord_result = (g.mid.clone(), now() + RESULT_SECONDS);
+            // nothing else may happen until then, and a window closed to the tray has no timer
+            self.bg(|| std::thread::sleep(std::time::Duration::from_secs_f64(RESULT_SECONDS + 1.0)), |ui, ()| ui.refresh_discord());
+        }
+        let last = last.filter(|_| now() < self.discord_result.1);
+        Some(discord::in_menus(session.as_deref(), last, since))
     }
     /// Tell Discord, if anything changed.
     pub fn refresh_discord(&mut self) {
@@ -869,7 +855,7 @@ pub const OPTIONS: [OptionRow; 8] = [
     } },
     OptionRow { name: "Animations", about: "Smooth movement everywhere", flag: "animations", run: |ui| toggle(ui, "animations") },
     OptionRow { name: "Gun skins", about: "Show everyone's Vandal and Phantom", flag: "show_skins", run: |ui| toggle(ui, "show_skins") },
-    OptionRow { name: "Discord status", about: "Shows your map and agent on your Discord profile", flag: "discord", run: |ui| {
+    OptionRow { name: "Discord status", about: "Shows your match, score and rank on your Discord profile", flag: "discord", run: |ui| {
         toggle(ui, "discord");
         ui.refresh_discord();
     } },

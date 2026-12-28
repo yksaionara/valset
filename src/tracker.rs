@@ -230,7 +230,7 @@ pub struct Skin {
     pub plain: bool, // the gun everyone starts with
 }
 
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Default)]
 pub struct Player {
     pub puuid: String,
     pub me: bool,

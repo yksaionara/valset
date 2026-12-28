@@ -406,11 +406,25 @@ impl Budget {
     }
 }
 
+/// What the Riot Client on this PC says you're doing.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Client {
+    pub state: String, // "MENUS", "PREGAME" or "INGAME"
+    pub score: Option<(i64, i64)>, // rounds in this match, your team's first, if it says
+}
+fn read_client(p: &Value) -> Option<Client> {
+    // newer clients moved these into groups of their own
+    let state = text(p, "sessionLoopState").or_else(|| text(&p["matchPresenceData"], "sessionLoopState"))?;
+    let rounds = |k: &str| [p, &p["partyPresenceData"], &p["matchPresenceData"]].into_iter().find_map(|v| v[k].as_i64());
+    let score = rounds("partyOwnerMatchScoreAllyTeam").zip(rounds("partyOwnerMatchScoreEnemyTeam"));
+    Some(Client { score: score.filter(|_| state == "INGAME"), state })
+}
+
 pub trait Backend: Send + Sync {
     fn connect(&self) -> R<Arc<dyn Api>>;
     fn game_running(&self) -> bool;
-    /// "MENUS", "PREGAME" or "INGAME" from the Riot Client on this PC, without using the internet
-    fn loop_state(&self, puuid: &str) -> Option<String>;
+    /// From the Riot Client on this PC, without using the internet
+    fn client(&self, puuid: &str) -> Option<Client>;
     /// puuid -> party id for friends
     fn party_ids(&self) -> HashMap<String, String>;
 }
@@ -423,9 +437,8 @@ impl Backend for RealBackend {
     fn game_running(&self) -> bool {
         game_running()
     }
-    fn loop_state(&self, puuid: &str) -> Option<String> {
-        let (_, p) = presences().into_iter().find(|(id, _)| id == puuid)?;
-        text(&p, "sessionLoopState").or_else(|| text(&p["matchPresenceData"], "sessionLoopState"))
+    fn client(&self, puuid: &str) -> Option<Client> {
+        read_client(&presences().into_iter().find(|(id, _)| id == puuid)?.1)
     }
     fn party_ids(&self) -> HashMap<String, String> {
         let id = |p: &Value| text(p, "partyId").or_else(|| text(&p["partyPresenceData"], "partyId"));
@@ -861,6 +874,19 @@ mod tests {
         assert!(b.room(126.5)); // the oldest no longer count
         b.limited(200.0, 39);
         assert!(!b.room(238.0) && b.room(365.0));
+    }
+    #[test]
+    fn reads_the_live_score() {
+        let old = json!({"sessionLoopState": "INGAME", "partyOwnerMatchScoreAllyTeam": 7, "partyOwnerMatchScoreEnemyTeam": 5});
+        assert_eq!(read_client(&old).unwrap().score, Some((7, 5)));
+        let new = json!({"matchPresenceData": {"sessionLoopState": "INGAME"},
+            "partyPresenceData": {"partyOwnerMatchScoreAllyTeam": 0, "partyOwnerMatchScoreEnemyTeam": 3}});
+        assert_eq!(read_client(&new).unwrap().score, Some((0, 3)));
+        // not said, or left over from the last match: no score rather than a wrong one
+        assert_eq!(read_client(&json!({"sessionLoopState": "INGAME"})).unwrap().score, None);
+        let menus = json!({"sessionLoopState": "MENUS", "partyOwnerMatchScoreAllyTeam": 13, "partyOwnerMatchScoreEnemyTeam": 9});
+        assert_eq!(read_client(&menus), Some(Client { state: "MENUS".into(), score: None }));
+        assert_eq!(read_client(&json!({})), None);
     }
     #[test]
     fn being_alone_is_not_a_failure() {

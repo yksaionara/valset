@@ -319,10 +319,11 @@ impl Backend for Demo {
     fn game_running(&self) -> bool {
         true
     }
-    fn loop_state(&self, _: &str) -> Option<String> {
+    fn client(&self, _: &str) -> Option<Client> {
         let mut w = lock(&self.w);
         w.advance(&tables(), false);
-        Some(match w.step { Step::Menus => "MENUS", Step::Select => "PREGAME", Step::Game => "INGAME" }.into())
+        let state = match w.step { Step::Menus => "MENUS", Step::Select => "PREGAME", Step::Game => "INGAME" };
+        Some(Client { state: state.into(), score: None })
     }
     fn party_ids(&self) -> HashMap<String, String> {
         HashMap::new()
